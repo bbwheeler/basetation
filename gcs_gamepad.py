@@ -1,27 +1,9 @@
 #!/usr/bin/env python3
 """
-═══════════════════════════════════════════════════════════════
-  GCS Gamepad Controller — MAVLink RC Override via Gamepad
-  Sends RC_CHANNELS_OVERRIDE to vehicle over UDP (WFB-NG relay)
-═══════════════════════════════════════════════════════════════
-
-Dependencies:
-    pip install pymavlink pygame
-
-Usage:
-    python gcs_gamepad.py [--host <vehicle_ip>] [--port <port>]
-
-FPV video display + recording starts automatically on the first available window
-(udpsrc port=5600). To disable, set GSTREAMER_AVAILABLE=False above.
-
-Controls (default gamepad layout):
-    Steering: Left Stick
-    Forward: Right Trigger
-    Reverse/Brake: Left Trigger
-    Arm/Start: Right Shoulder Button
-    Disarm/Stop: Left Shoulder Button
-    Emergency Stop: B
+GCS Gamepad Controller — MAVLink RC Override via Gamepad
 """
+
+__version__ = "0.1.0"
 
 import sys
 import time
@@ -30,8 +12,19 @@ import threading
 import signal
 import os
 from datetime import datetime
-import pygame
-from pymavlink import mavutil
+try:
+    import pygame
+    PYGAME_AVAILABLE = True
+except ImportError:
+    pygame = None
+    PYGAME_AVAILABLE = False
+
+try:
+    from pymavlink import mavutil
+    PYMAVLINK_AVAILABLE = True
+except ImportError:
+    mavutil = None
+    PYMAVLINK_AVAILABLE = False
 
 try:
     import gi
@@ -136,6 +129,7 @@ class VideoManager:
     def __init__(self, enabled: bool = True):
         self.enabled   = False
         self.running   = False
+        self.pipeline  = None
         self.thread    = None
         self._stop_event     = threading.Event()
         self.output_file_str = ""
@@ -249,6 +243,8 @@ class MAVLinkSender(threading.Thread):
         self._stop_event = threading.Event()
 
     def connect(self):
+        if not PYMAVLINK_AVAILABLE:
+            raise RuntimeError("pymavlink is not available (pip install pymavlink)")
         print(clr(f"  Connecting to vehicle at {self.conn_str} …", CYAN))
         # ── FIX: use udpout: so pymavlink SENDS to the target rather than
         #         binding as a server.  "udp:" binds a listener; WFB-NG never
@@ -335,6 +331,9 @@ class MAVLinkSender(threading.Thread):
 # ─── Calibration helper ───────────────────────────────────────────────────────
 
 def run_calibration():
+    if not PYGAME_AVAILABLE:
+        print(clr("  pygame is not available (pip install pygame).", RED))
+        return
     pygame.init()
     pygame.joystick.init()
     if pygame.joystick.get_count() == 0:
@@ -455,6 +454,11 @@ def main():
     if args.calibrate:
         run_calibration()
         return
+
+    if not PYGAME_AVAILABLE or not PYMAVLINK_AVAILABLE:
+        print(clr("\n  ERROR: pygame and pymavlink are required to run the "
+                  "controller (pip install pygame pymavlink).\n", RED))
+        sys.exit(1)
 
     # ── Init pygame & video management ─────────────────────────────────────
     gst      = VideoManager()
