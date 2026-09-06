@@ -428,15 +428,13 @@ def render_hud(
         "",
     ])
 
-    # Move cursor up to overwrite previous HUD, then clear each line individually.
-    # Using \033[K (clear to end of line) instead of \033[J (clear below) so we
-    # don't wipe video output or other terminal content underneath our HUD block.
+    # Move cursor up to overwrite previous HUD, then clear each line and rewrite
+    # it top-to-bottom. Using \033[K (clear to end of line) instead of \033[J
+    # (clear below) so we don't wipe video output or other terminal content
+    # underneath our HUD block.
     sys.stdout.write(f"\033[{len(lines)}A")
-    for i, line in enumerate(reversed(lines)):
-        if i < len(lines) - 1:
-            sys.stdout.write("\r\033[K\n")
-        else:
-            sys.stdout.write("\r" + line + "\n")
+    for line in lines:
+        sys.stdout.write("\r\033[K" + line + "\n")
     sys.stdout.flush()
 
 # ─── Main loop ────────────────────────────────────────────────────────────────
