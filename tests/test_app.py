@@ -7,7 +7,7 @@ import tempfile
 import threading
 import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import FakeJoystick, Stdout
@@ -110,6 +110,19 @@ class TestBuildPipeline(unittest.TestCase):
     def test_unknown_kind_rejected(self):
         with self.assertRaises(ValueError):
             mod.build_pipeline(5600, mod.FPV_CODEC, kind="telepathy")
+
+    def test_overlay_follows_scaling_and_precedes_the_sink(self):
+        s = mod.build_pipeline(5600, mod.FPV_CODEC, hud=True)
+        self.assertLess(s.index("videoscale"), s.index("textoverlay"))
+        self.assertLess(s.index("textoverlay"), s.index("autovideosink"))
+
+    def test_record_and_overlay_coexist(self):
+        s = mod.build_pipeline(
+            5600, mod.FPV_CODEC, hud=True, record_path="/tmp/a.mkv"
+        )
+        for element in ("tee name=t", "textoverlay name=hud",
+                        "matroskamux", "filesink location=/tmp/a.mkv"):
+            self.assertIn(element, s)
 
 
 class TestVideoBusMessage(unittest.TestCase):
@@ -235,6 +248,97 @@ class TestVideoManagerLifecycle(unittest.TestCase):
         self.assertNotIn("filesink", pipeline_str)
         self.assertEqual(mgr.output_file_str, "")
 
+    def test_start_parse_failure_leaves_manager_disabled(self):
+        fake_gst = MagicMock()
+        fake_gst.parse_launch.side_effect = RuntimeError("no such element")
+        with patch.object(mod, "GSTREAMER_AVAILABLE", True), \
+             patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            mgr = mod.VideoManager()
+            self.assertFalse(mgr.start())
+        self.assertFalse(mgr.enabled)
+        self.assertFalse(mgr.running)
+        self.assertIsNone(mgr.thread)
+
+    def test_start_passes_hud_and_fullscreen_options_to_the_pipeline(self):
+        fake_gst = MagicMock()
+        with patch.object(mod, "GSTREAMER_AVAILABLE", True), \
+             patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.threading, "Thread", return_value=MagicMock()), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            mgr = mod.VideoManager(
+                fullscreen=True, hud=True, panel_size=(1280, 720)
+            )
+            self.assertTrue(mgr.start())
+
+        pipeline_str = fake_gst.parse_launch.call_args[0][0]
+        self.assertIn("textoverlay name=hud", pipeline_str)
+        self.assertIn("xvimagesink name=vsink fullscreen=true", pipeline_str)
+        self.assertIn("video/x-raw,width=1280,height=720", pipeline_str)
+
+    def test_run_sets_playing_on_start_and_null_on_stop(self):
+        # A pre-set stop event makes _run() a single synchronous pass: PLAYING,
+        # no bus message, then NULL, without a real thread or display.
+        mgr = mod.VideoManager.__new__(mod.VideoManager)
+        mgr.pipeline = MagicMock()
+        mgr._stop_event = threading.Event()
+        mgr._stop_event.set()
+        fake_gst = MagicMock()
+        with patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            mgr._run()
+
+        self.assertEqual(
+            mgr.pipeline.set_state.call_args_list,
+            [call(fake_gst.State.PLAYING), call(fake_gst.State.NULL)],
+        )
+
+    def test_run_stops_on_a_bus_error(self):
+        mgr = mod.VideoManager.__new__(mod.VideoManager)
+        mgr.pipeline = MagicMock()
+        mgr._stop_event = threading.Event()
+        fake_gst = MagicMock()
+        msg = MagicMock()
+        msg.type = fake_gst.MessageType.ERROR
+        msg.parse_error.return_value = ("boom", "debug")
+        bus = MagicMock()
+        bus.timed_pop_filtered.return_value = msg
+        mgr.pipeline.get_bus.return_value = bus
+        with patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            mgr._run()
+
+        self.assertTrue(mgr._stop_event.is_set())
+        self.assertEqual(
+            mgr.pipeline.set_state.call_args_list[-1],
+            call(fake_gst.State.NULL),
+        )
+
+    def test_stop_sends_eos_joins_the_thread_and_marks_stopped(self):
+        mgr = mod.VideoManager.__new__(mod.VideoManager)
+        mgr.enabled = True
+        mgr.running = True
+        mgr.pipeline = MagicMock()
+        mgr.thread = MagicMock()
+        mgr._stop_event = threading.Event()
+        fake_gst = MagicMock()
+        with patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            mgr.stop()
+
+        mgr.pipeline.send_event.assert_called_once_with(
+            fake_gst.Event.new_eos.return_value
+        )
+        mgr.thread.join.assert_called_once_with(timeout=3.0)
+        self.assertFalse(mgr.running)
+
+    def test_stop_is_a_noop_when_never_started(self):
+        mgr = mod.VideoManager(enabled=False)
+        with patch.object(mod.sys, "stdout", Stdout()):
+            mgr.stop()
+        self.assertIsNone(mgr.pipeline)
+        self.assertFalse(mgr.running)
+
 
 class TestTick(unittest.TestCase):
     """tick() is the whole loop body: events, axes, HUD refresh, quit."""
@@ -284,6 +388,15 @@ class TestTick(unittest.TestCase):
         self.assertTrue(state.estop)
         self.assertFalse(state.armed)
         self.assertIn("EMERGENCY STOP", out.text())
+
+    def test_arm_button_clears_a_latched_estop(self):
+        state = mod.ControllerState()
+        state.estop = True
+        _, state, _out = self._tick(
+            [_event(mod.pygame.JOYBUTTONDOWN, button=7)], state=state
+        )
+        self.assertTrue(state.armed)
+        self.assertFalse(state.estop)
 
     def test_unmapped_button_is_ignored(self):
         _, state, _out = self._tick([_event(mod.pygame.JOYBUTTONDOWN, button=3)])
@@ -399,6 +512,155 @@ class TestParseArgs(unittest.TestCase):
                      "--bench", "--calibrate"):
             self.assertIn(flag, help_text)
         self.assertNotIn("--no-arm", help_text)
+
+    def test_explicit_host_and_port(self):
+        args = mod.parse_args(["--host", "10.0.0.7", "--port", "14551"])
+        self.assertEqual(args.host, "10.0.0.7")
+        self.assertEqual(args.port, 14551)
+
+    def test_calibrate_flag(self):
+        self.assertFalse(mod.parse_args([]).calibrate)
+        self.assertTrue(mod.parse_args(["--calibrate"]).calibrate)
+
+
+class TestVideoFlagInteractions(unittest.TestCase):
+    """Section 4: --no-video wins over --record and says so."""
+
+    def _resolve(self, *argv):
+        out = Stdout()
+        with patch.object(mod.sys, "stdout", out):
+            enabled, record_path = mod.resolve_video_options(
+                mod.parse_args(list(argv))
+            )
+        return enabled, record_path, out.text()
+
+    def test_defaults_run_video_without_recording(self):
+        self.assertEqual(self._resolve(), (True, None, ""))
+
+    def test_no_video_disables_the_window(self):
+        self.assertEqual(self._resolve("--no-video"), (False, None, ""))
+
+    def test_record_enables_video_and_sets_the_path(self):
+        self.assertEqual(
+            self._resolve("--record"), (True, mod.DEFAULT_RECORD_DIR, "")
+        )
+
+    def test_record_with_explicit_directory(self):
+        self.assertEqual(
+            self._resolve("--record", "/tmp/rec"), (True, "/tmp/rec", "")
+        )
+
+    def test_no_video_with_record_is_ignored_with_a_warning(self):
+        enabled, record_path, output = self._resolve("--no-video", "--record")
+        self.assertEqual((enabled, record_path), (False, None))
+        self.assertIn("--record ignored", output)
+
+    def test_bench_does_not_change_video_options(self):
+        self.assertEqual(self._resolve("--bench"), (True, None, ""))
+
+
+class TestCalibrateShortCircuit(unittest.TestCase):
+    """--calibrate returns before sockets, threads or a video pipeline exist."""
+
+    def test_calibrate_runs_before_any_other_setup(self):
+        args = types.SimpleNamespace(calibrate=True)
+        with patch.object(mod, "parse_args", return_value=args), \
+             patch.object(mod, "run_calibration") as calibrate, \
+             patch.object(mod.pygame, "init") as pygame_init:
+            mod.main()
+
+        calibrate.assert_called_once_with()
+        pygame_init.assert_not_called()
+
+
+class _CalibrationPad(FakeJoystick):
+    """FakeJoystick plus the identity/button calls the calibration loop makes."""
+
+    def __init__(self, axes, buttons=()):
+        super().__init__(axes)
+        self._buttons = list(buttons)
+
+    def init(self):
+        pass
+
+    def get_name(self):
+        return "Fake Pad"
+
+    def get_numbuttons(self):
+        return len(self._buttons)
+
+    def get_button(self, index):
+        return self._buttons[index]
+
+
+class TestFormatCalibrationLine(unittest.TestCase):
+    """The calibration readout is a pure function of axes and buttons."""
+
+    def test_lists_every_axis_and_button(self):
+        line = mod.format_calibration_line([0.0, 0.5], [0, 1])
+        self.assertIn("[0]=+0.00", line)
+        self.assertIn("[1]=+0.50", line)
+        self.assertIn("Axes:", line)
+        self.assertIn("Btns:", line)
+
+    def test_active_axis_is_highlighted(self):
+        line = mod.format_calibration_line([0.0, 0.5], [])
+        self.assertIn(mod.YELLOW + "[1]=+0.50" + mod.RESET, line)
+        self.assertIn(mod.GREY + "[0]=+0.00" + mod.RESET, line)
+
+    def test_pressed_button_is_highlighted(self):
+        line = mod.format_calibration_line([], [0, 1])
+        self.assertIn(mod.GREEN + "[1]" + mod.RESET, line)
+        self.assertIn(mod.GREY + "[0]" + mod.RESET, line)
+
+    def test_empty_pad_does_not_raise(self):
+        line = mod.format_calibration_line([], [])
+        self.assertIn("Axes:", line)
+        self.assertIn("Btns:", line)
+
+
+class TestRunCalibration(unittest.TestCase):
+    """run_calibration() with a fake pygame module exits on Ctrl+C."""
+
+    def _run(self, pad):
+        fake_pygame = MagicMock()
+        fake_pygame.joystick.get_count.return_value = 1
+        fake_pygame.joystick.Joystick.return_value = pad
+        out = Stdout()
+        with patch.object(mod, "PYGAME_AVAILABLE", True), \
+             patch.object(mod, "pygame", fake_pygame), \
+             patch.object(mod.time, "sleep", side_effect=KeyboardInterrupt), \
+             patch.object(mod.sys, "stdout", out):
+            mod.run_calibration()
+        return out.text(), fake_pygame
+
+    def test_prints_axes_and_buttons_then_exits_on_ctrl_c(self):
+        text, fake_pygame = self._run(_CalibrationPad([0.0, 0.5], [0, 1]))
+        self.assertIn("Calibrating: Fake Pad", text)
+        self.assertIn("Axes: 2", text)
+        self.assertIn("Buttons: 2", text)
+        self.assertIn("[1]=+0.50", text)
+        self.assertIn("Calibration done", text)
+        fake_pygame.quit.assert_called_once()
+
+    def test_no_gamepad_exits_before_the_loop(self):
+        fake_pygame = MagicMock()
+        fake_pygame.joystick.get_count.return_value = 0
+        out = Stdout()
+        with patch.object(mod, "PYGAME_AVAILABLE", True), \
+             patch.object(mod, "pygame", fake_pygame), \
+             patch.object(mod.time, "sleep") as sleep, \
+             patch.object(mod.sys, "stdout", out):
+            mod.run_calibration()
+        self.assertIn("No gamepad found", out.text())
+        sleep.assert_not_called()
+
+    def test_missing_pygame_reports_and_returns(self):
+        out = Stdout()
+        with patch.object(mod, "PYGAME_AVAILABLE", False), \
+             patch.object(mod.sys, "stdout", out):
+            mod.run_calibration()
+        self.assertIn("pygame is not available", out.text())
 
 
 if __name__ == "__main__":

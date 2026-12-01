@@ -37,6 +37,7 @@ except (ImportError, ValueError):
 
 DEFAULT_HOST        = "127.0.0.1"   # Vehicle IP (through WFB-NG relay)
 DEFAULT_PORT        = 14550          # GCS-side WFB-NG port
+DEFAULT_RECORD_DIR  = "recordings"  # relative: gitignored, never an absolute path
 HEARTBEAT_INTERVAL  = 1.0           # seconds between heartbeats
 RC_SEND_INTERVAL    = 0.015625      # seconds between RC overrides (64 Hz)
 RC_TIMEOUT          = 0.5           # seconds without input → send neutral
@@ -540,6 +541,21 @@ class MAVLinkSender(threading.Thread):
 
 # ─── Calibration helper ───────────────────────────────────────────────────────
 
+def format_calibration_line(axes, buttons) -> str:
+    """Two-line live readout: axes that are off rest in yellow, pressed buttons
+    in green. Pure formatting, so the calibration output is testable headless."""
+    return (
+        "  Axes: " + "  ".join(
+            clr(f"[{i}]={v:+.2f}", YELLOW if abs(v) > 0.1 else GREY)
+            for i, v in enumerate(axes)
+        )
+        + "\n  Btns: " + "  ".join(
+            clr(f"[{i}]", GREEN if b else GREY)
+            for i, b in enumerate(buttons)
+        )
+    )
+
+
 def run_calibration():
     if not PYGAME_AVAILABLE:
         print(clr("  pygame is not available (pip install pygame).", RED))
@@ -559,18 +575,9 @@ def run_calibration():
     try:
         while True:
             pygame.event.pump()
-            axes    = [round(js.get_axis(i), 3) for i in range(js.get_numaxes())]
+            axes    = [js.get_axis(i) for i in range(js.get_numaxes())]
             buttons = [js.get_button(i) for i in range(js.get_numbuttons())]
-            line = (
-                "  Axes: " + "  ".join(
-                    clr(f"[{i}]={v:+.2f}", YELLOW if abs(v) > 0.1 else GREY)
-                    for i, v in enumerate(axes)
-                )
-                + "\n  Btns: " + "  ".join(
-                    clr(f"[{i}]", GREEN if b else GREY)
-                    for i, b in enumerate(buttons)
-                )
-            )
+            line = format_calibration_line(axes, buttons)
             sys.stdout.write("\033[2A\033[J" + line + "\n")
             time.sleep(0.1)
     except KeyboardInterrupt:
@@ -678,9 +685,22 @@ def parse_args(argv=None):
     parser.add_argument("--bench",     action="store_true",
                         help="Bench only: arm at startup, arm gate and 0.5 s input watchdog off")
     parser.add_argument("--no-video",  action="store_true",  help="Disable the FPV video window (terminal HUD only)")
-    parser.add_argument("--record",    nargs="?", const="recordings", default=None,
-                        metavar="DIR", help="Record the FPV stream to DIR (default ./recordings)")
+    parser.add_argument("--record",    nargs="?", const=DEFAULT_RECORD_DIR,
+                        default=None, metavar="DIR",
+                        help=f"Record the FPV stream to DIR (default ./{DEFAULT_RECORD_DIR})")
     return parser.parse_args(argv)
+
+
+def resolve_video_options(args):
+    """Apply the section-4 flag rules; return ``(video_enabled, record_path)``.
+
+    ``--no-video`` disables the FPV stream, so ``--record`` has nothing to
+    record: warn once and drop the path rather than silently writing nothing.
+    """
+    if args.no_video and args.record:
+        print(clr("  --record ignored: --no-video disables the FPV stream.", YELLOW))
+        return False, None
+    return not args.no_video, args.record
 
 
 def tick(events, js, state: ControllerState, video_mgr: VideoManager,
@@ -746,13 +766,10 @@ def main():
                   "controller (pip install pygame pymavlink).\n", RED))
         sys.exit(1)
 
-    record_path = args.record
-    if args.no_video and record_path:
-        print(clr("  --record ignored: --no-video disables the FPV stream.", YELLOW))
-        record_path = None
+    video_enabled, record_path = resolve_video_options(args)
 
     # ── Init pygame & video management ─────────────────────────────────────
-    video_mgr = VideoManager(not args.no_video, record_path=record_path)
+    video_mgr = VideoManager(video_enabled, record_path=record_path)
     pygame.init()
     pygame.joystick.init()
 
