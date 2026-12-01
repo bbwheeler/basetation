@@ -560,6 +560,21 @@ class TestVideoManagerLifecycle(unittest.TestCase):
         self.assertFalse(mgr.running)
         self.assertIsNone(mgr.thread)
 
+    def test_gst_init_failure_falls_back_to_the_terminal(self):
+        # gi can be installed while the GStreamer system libraries are
+        # missing: Gst.init raises, and that must not kill main() with a
+        # traceback — the terminal HUD takes over instead.
+        fake_gst = MagicMock()
+        fake_gst.init.side_effect = ValueError("Library 'gstreamer-1.0' not found")
+        out = Stdout()
+        with patch.object(mod, "GSTREAMER_AVAILABLE", True), \
+             patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.sys, "stdout", out):
+            mgr = mod.VideoManager()
+            self.assertFalse(mgr.start())
+        self.assertFalse(mgr.enabled)
+        self.assertIn("GStreamer", out.text())
+
     def test_start_passes_hud_and_fullscreen_options_to_the_pipeline(self):
         fake_gst = MagicMock()
         with patch.object(mod, "GSTREAMER_AVAILABLE", True), \

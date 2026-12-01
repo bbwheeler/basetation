@@ -375,8 +375,6 @@ class VideoManager:
             print(clr("  [Video] GStreamer unavailable (pip install pygobject).", GREY))
             return False
 
-        Gst.init(None)
-
         record_file = None
         if self.record_path:
             os.makedirs(self.record_path, exist_ok=True)
@@ -393,9 +391,13 @@ class VideoManager:
         )
 
         try:
+            Gst.init(None)
             self.pipeline = Gst.parse_launch(pipeline_str)
         except Exception as e:
-            print(clr(f"\n  {self.spec.name} pipeline parse error: {e}", RED))
+            # init fails when gi is installed but the GStreamer runtime is
+            # missing; parse fails when an element is absent. Both leave the
+            # stream disabled so the terminal HUD takes over.
+            print(clr(f"\n  {self.spec.name} GStreamer error: {e}", RED))
             return False
         if not self.pipeline:
             return False
@@ -490,7 +492,11 @@ class ControllerState:
         self.armed         = False
         self.estop         = False
         self.last_input_ts = time.monotonic()
-        self.lock          = threading.Lock()
+        # RLock, not Lock: SIGINT lands on the main thread, which may already
+        # hold this lock inside tick() or hud_rows(). shutdown() then calls
+        # safe_neutral() on the same thread, and a plain Lock would deadlock
+        # the shutdown. Cross-thread exclusion is unchanged.
+        self.lock          = threading.RLock()
 
     def safe_neutral(self):
         with self.lock:

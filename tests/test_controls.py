@@ -3,6 +3,7 @@
 
 import os
 import sys
+import threading
 import unittest
 from unittest.mock import MagicMock
 
@@ -221,6 +222,37 @@ class TestAxisGuards(unittest.TestCase):
         self.assertEqual(steer, mod.MAV_MAX)
         self.assertGreater(thr, mod.MAV_CENTRE)
         self.assertTrue(active)
+
+
+class TestControllerState(unittest.TestCase):
+    """ControllerState is shared by three threads and a signal handler."""
+
+    def test_safe_neutral_reenters_from_a_signal_handler(self):
+        # SIGINT lands on the main thread, which can already hold the lock
+        # inside tick() or hud_rows(). shutdown() then calls safe_neutral()
+        # on the same thread: a plain Lock would deadlock the shutdown.
+        state = mod.ControllerState()
+        state.steering_mav = 2000
+        with state.lock:
+            self.assertTrue(state.lock.acquire(timeout=0.1))
+            try:
+                state.safe_neutral()
+                self.assertEqual(state.steering_mav, mod.MAV_CENTRE)
+            finally:
+                state.lock.release()
+
+    def test_lock_excludes_other_threads(self):
+        # Reentrancy must stay thread-local: the sender thread must still
+        # block while the main thread holds the lock.
+        state = mod.ControllerState()
+        blocked = threading.Thread(target=state.safe_neutral, daemon=True)
+        with state.lock:
+            blocked.start()
+            blocked.join(timeout=0.2)
+            self.assertTrue(blocked.is_alive())
+        blocked.join(timeout=2.0)
+        self.assertFalse(blocked.is_alive())
+        self.assertEqual(state.steering_mav, mod.MAV_CENTRE)
 
 
 class TestMappingTable(unittest.TestCase):
