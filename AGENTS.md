@@ -6,9 +6,11 @@
   HUD, GStreamer stream pipelines, and three threads (main input loop,
   `MAVLinkSender`, per-stream GStreamer pipeline).
 - `tests/` — unittest suite. Runs without a gamepad, GStreamer, or pymavlink:
-  missing dependencies are stubbed in `sys.modules` (today that stub block is
-  inline at the top of the test module). Run with
-  `python3 -m unittest discover -s tests -v`.
+  `tests/support.py` stubs anything missing in `sys.modules` and holds the
+  shared fakes (`FakeJoystick`, `FakeMav`, `FakeClock`, `Stdout`). Test files:
+  `test_controls.py` (control math, mapping tables, HUD), `test_sender.py`
+  (`MAVLinkSender`), `test_app.py` (pipeline builder, `VideoManager`, `tick()`,
+  shutdown, CLI). Run with `python3 -m unittest discover -s tests -v`.
 - `docs/design.md` — architecture, defect list, simplification plan,
   extensibility model, control contract, testing plan, numbered implementation
   steps. Read this before changing behavior.
@@ -65,9 +67,8 @@ button, and disables the 0.5 s input watchdog. Use it only on a bench.
 ## Tests
 
 - Every change runs `python3 -m unittest discover -s tests -v`.
-- Tests may not require hardware, `gi`, `pygame`, or `pymavlink`; the planned
-  `tests/support.py` (dependency stubs, `FakeClock`, `FakeMav`) is step 6 in
-  `docs/design.md`.
+- Tests may not require hardware, `gi`, `pygame`, or `pymavlink`: every test
+  file imports `tests/support.py` first, which stubs whatever is missing.
 - New behavior needs a test in the same commit. If something cannot be tested
   headlessly, say so in `docs/design.md` and add a manual check.
 
