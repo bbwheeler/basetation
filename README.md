@@ -32,7 +32,8 @@ pip install pymavlink pygame pygobject
 
 `pygobject` is needed for the video window; without it the app runs with the
 terminal HUD only. GStreamer system packages: `gstreamer1.0-plugins-base`,
-`-good`, `-libav` (and `-ugly` if you use x264enc for local tests).
+`-good`, `-bad` (h264parse/h265parse live here), `-libav`, and `-ugly` if you
+use x264enc for local tests.
 
 ## Run
 
@@ -90,7 +91,9 @@ python3 gcs_gamepad.py --stream rear:5602:h264:video:display
 python3 gcs_gamepad.py --stream rear:5602:h265:video:display
 ```
 
-Set the WFB-NG transmitter to send each stream on its own RTP port first.
+Repeat `--stream` to add several streams at once; a spec whose name already
+exists replaces the default entry. Set the WFB-NG transmitter to send each
+stream on its own RTP port first.
 
 ## Tests
 

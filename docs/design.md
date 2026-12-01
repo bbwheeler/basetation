@@ -214,13 +214,18 @@ Details that matter:
 - `markup=true` turns on Pango markup, which is where HUD colours and the
   per-line size change come from. Every value the HUD interpolates must be
   escaped before it reaches the markup string.
-- `font-desc="Sans 30"` with `shaded-background=true`. 30 px at 323 ppi is
-  about 2.4 mm; the status line uses Pango `<span size="x-large">` to stand
-  out. Do not go below 26 px.
-- `--fullscreen` sets the sink's `fullscreen` property when the sink exposes
-  one (`xvimagesink` and `glimagesink` do). When it does not, start the app
-  under a kiosk window manager rule; document that in README rather than
-  adding a window-manager library.
+- `font-desc="Sans 30"` with `shaded-background=true`. Pango sizes are points:
+  at its default 96 DPI that is a 40 px em box, roughly 30 px cap height,
+  about 2.4 mm on a 323 ppi panel. The status line uses Pango
+  `<span size="x-large">` to stand out. Do not go below 26 pt.
+- `--fullscreen` is a parse-time choice, not a runtime property lookup.
+  `autovideosink` is a bin and has no `fullscreen` property (the property
+  lives on its child `xvimagesink`/`glimagesink`), so `build_pipeline` emits
+  `xvimagesink name=vsink fullscreen=true sync=false` when `fullscreen=True`
+  and `autovideosink sync=false` otherwise. If `xvimagesink` is unavailable
+  the pipeline fails to parse and video falls back to the terminal HUD; the
+  panel can also be handled by a kiosk window manager rule, documented in
+  README, without adding a window-manager library.
 - HUD updates are `overlay.set_property("text", markup)` at 10 Hz from the
   main loop. Property writes are thread-safe, so the video thread only runs
   the bus watch.
@@ -235,10 +240,11 @@ once by `hud_rows()`.
 
 Delete:
 
-- `docs/ui-design.md` (absorbed here).
+- `docs/ui-design.md` (already deleted; absorbed here).
 - All GTK4, `cairooverlay`, unified-window and frame-copy plans.
-- `pipeline.get_by_name`, `GstVideo`, `__version__`, bus-loop `sleep`,
-  redundant `pygame.event.pump()`, `Gst.State.FLUSHING`.
+- The `pipeline.get_by_name('autovideosink')` call on an unnamed element,
+  `GstVideo`, `__version__`, bus-loop `sleep`, redundant
+  `pygame.event.pump()`, `Gst.State.FLUSHING`. A named `hud` lookup stays.
 - The always-on `tee`/recording branch; it becomes conditional on `--record`.
 - The 20-blank-line print and cursor-count redraw.
 - Duplicate neutralisation code in estop, disarm and the watchdog: one
@@ -286,13 +292,24 @@ CLI surface after the work:
 
 `--no-arm` is replaced by `--bench`; nothing else is removed.
 
+Flag interactions, resolved in favour of doing nothing surprising:
+
+- `--no-video` disables every video sink, including `--stream ...:display`
+  branches; audio streams still play. `--fullscreen` then has no effect.
+- `--record` applies to the default FPV stream only. With `--no-video` it is
+  ignored with a one-line warning rather than silently recording nothing.
+- `--stream` may be repeated to add several streams; a spec whose name
+  already exists replaces that entry in `STREAMS`.
+- `--calibrate` short-circuits before any socket, thread or video pipeline
+  is created.
+
 ---
 
 ## 5. Extensibility: streams
 
 Every input is a stream: a UDP port, a codec, and a direction. One table
-drives pipeline construction, so adding a camera or an audio channel is a
-table entry plus one CLI flag, not new code.
+drives pipeline construction. A permanent stream is one `STREAMS` entry; an
+ad-hoc stream is one repeated `--stream` flag. Neither needs new code.
 
 ```python
 Codec = namedtuple("Codec", "caps depay parse decoder")
@@ -346,12 +363,15 @@ Adding a second camera shown in its own window:
 python3 gcs_gamepad.py --stream rear:5602:h264:video:display
 ```
 
-Only streams with the trailing `:display` flag get decoded and shown. A stream
-without it is still constructed and its packets are dropped, which keeps the
-port visibly in use while you debug WFB-NG. Decoding three 1080p streams on a
-tablet-class GCS will stutter, so leave backup cameras undecoded unless you
-need them, or record them and watch the file later. A stream that is neither
-displayed nor recorded costs one `udpsrc` and a depay, which is acceptable.
+The `:display` flag governs video only. A video stream with it is decoded and
+shown; without it the stream is still constructed but its packets are dropped,
+which keeps the port visibly in use while you debug WFB-NG. An audio stream
+(`kind="audio"`) always decodes and plays through `autoaudiosink`; it does not
+take `:display`. Decoding three 1080p streams on a tablet-class GCS will
+stutter, so leave backup cameras undecoded unless you need them. Recording
+additional streams is not exposed by the CLI (section 4); `--record` is for
+the FPV feed. An undecoded, unrecorded stream costs one `udpsrc` and a depay,
+which is acceptable.
 
 WFB-NG side: teach the transmitter to send audio on its own RTP port. The GCS
 needs no change beyond the `--stream` argument. Keep the default table to the
@@ -475,6 +495,14 @@ Design for testability, not mocks everywhere:
   a terminal.
 - Calibration loop splits into `format_calibration_line(axes, buttons)`,
   which is a pure function.
+- Argument parsing splits into `parse_args(argv=None)`, so CLI tests pass a
+  list and never enter `main()`'s loop. With `pygame` stubbed as a
+  `MagicMock`, `main()` is not safely runnable in CI: joystick calls and
+  time comparisons receive `MagicMock`s.
+- `VideoManager.__init__` only stores configuration; `start()` creates the
+  pipeline and thread, and `handle_bus_message(msg)` handles one bus
+  message. Tests call those directly with a fake pipeline and a fake bus,
+  so no thread is started and no real `gi` is needed.
 
 Test matrix:
 
@@ -537,10 +565,12 @@ Remove `__version__`, the `GstVideo` import, `pipeline.get_by_name(...)`,
 the stale "20 Hz" comment. Replace `bus.timed_pop_wait(...)` with
 `bus.timed_pop_filtered(50 * Gst.MSECOND, ERROR | EOS)` in a loop, and
 replace `set_state(FLUSHING)` with a straight `set_state(NULL)` after the
-loop.
+loop. Put one message's handling in `handle_bus_message(msg)` so step 9 can
+test ERROR/EOS synchronously without a live thread.
 Verify: tests pass; `python3 -m py_compile gcs_gamepad.py`;
-`grep -n "timed_pop_wait\|FLUSHING\|GstVideo\|get_by_name" gcs_gamepad.py`
-returns nothing.
+`grep -n "timed_pop_wait\|FLUSHING\|GstVideo" gcs_gamepad.py` returns
+nothing. `get_by_name` is removed only for the *unnamed* autovideosink
+lookup; looking up the named `hud` element in step 10 is intentional.
 Expected: video thread survives startup, terminal is quiet during playback.
 
 **Step 2. Make the video pipeline a pure builder; recording opt-in**
@@ -550,12 +580,14 @@ panel_size=(1920, 1200), hud=False, fullscreen=False) -> str` (section 5). The
 `tee` and `matroskamux ! filesink` branch appears only when `record_path` is
 not None. Default recording directory becomes `recordings/` under the working
 directory; add `recordings/` to `.gitignore`. `VideoManager.__init__` takes
-`record_path` and stores the string it passed to `parse_launch`. Add the
-`--no-video` flag here (VideoManager starts disabled; the terminal HUD keeps
-running) and the `--record [DIR]` flag.
+and stores `record_path`, `fullscreen` and the stream options; `start()` builds
+the pipeline string, calls `parse_launch` and starts the thread (section 7).
+Add the `--no-video` flag here (VideoManager starts disabled; the terminal
+HUD keeps running) and the `--record [DIR]` flag.
 Verify: tests pass; add `test_pipeline_builder_*` cases in this step if
-easier (they are listed for step 9, either order is fine); run with
-`--record /tmp/rec` and confirm one `.mkv` appears and `/tmp/rec` is created.
+easier (they are listed for step 9, either order is fine). Recording to
+`/tmp/rec` and confirming one `.mkv` appears is a manual check — it needs
+GStreamer and a video feed, neither available in CI.
 Expected: no recording unless asked, no absolute paths in the source.
 
 **Step 3. Fix axis guards, one mapping table, HUD gets real arguments**
@@ -578,25 +610,31 @@ Use `time.monotonic()` throughout. Split one loop iteration into
 `tick(now)`; `run()` holds the deadline loop
 (`next_send += RC_SEND_INTERVAL; sleep(max(0, next_send - monotonic()))`).
 `connect()` catches exceptions, sets `self.link_state = "down"`, and `run()`
-retries every 1 s. Nothing can be sent until a socket exists, so the retry loop
-logs the failure and keeps trying. Any send exception sets
+retries every 1 s. That fixed retry replaces the backoff sketched in section 2:
+one timer is enough here and keeps the state machine small. Nothing can be
+sent until a socket exists, so the retry loop logs the failure and keeps
+trying. Any send exception sets
 `link_state="down"`; a successful send sets it back to `"up"`. `stop()` sets
 the flag, joins with timeout, then sends one neutral override and closes.
-Verify: tests pass; `python3 gcs_gamepad.py --bench --no-video --host
-127.0.0.250` with no receiver shows repeated retry lines and no traceback;
-Ctrl+C exits cleanly.
+Verify: tests pass. The live retry check (`python3 gcs_gamepad.py --bench
+--no-video --host 127.0.0.250`, no receiver, repeated retry lines, no
+traceback, clean Ctrl+C) is manual — it needs pygame and pymavlink.
 Expected: sender never dies silently, failsafe uses a monotonic clock.
 
 **Step 5. Extract the main loop, unify shutdown, rename `--no-arm`**
 Files: `gcs_gamepad.py`.
 Move the body of `while True:` into `tick(events, js, state, video_mgr,
 hud_ctx)`, where `hud_ctx` is a dict of gamepad name, connection string and
-flags; `main()` keeps argument parsing, wiring, the clock, and the loop.
+flags. Split argument parsing into `parse_args(argv=None)` returning the
+namespace; `main()` calls it, then does wiring, the clock, and the loop.
+Tests call `parse_args([...])` directly and never enter the loop.
 One `shutdown(reason)` used by SIGINT, SIGTERM, `pygame.QUIT` and video
 failure: neutralize, `sender.stop()`, `video.stop()`, `pygame.quit()`. Rename
 `--no-arm` to `--bench` (semantics: armed at start, input watchdog off).
 Verify: tests pass; `python3 gcs_gamepad.py --help` lists the flags from
-section 4; Ctrl+C, window close, and SIGTERM all exit code 0.
+section 4 (headless-safe: argparse runs before the dependency check).
+Ctrl+C, window close and SIGTERM all exiting 0 is a manual check — it needs
+pygame and a joystick.
 Expected: one code path for shutdown, flags match the docs.
 
 ### Phase 2: tests
@@ -634,12 +672,14 @@ Expected: failsafe behavior proven without a socket.
 
 **Step 9. Pipeline, VideoManager, dispatch, calibration tests**
 Files: `tests/test_app.py`.
-Assert built pipeline strings for video/audio/record/overlay variants; mock
-`Gst` to check `parse_launch` input, PLAYING on start, NULL on stop, and that
-a bus ERROR stops the manager without raising; call `tick()` with synthetic
-`pygame.event` objects for buttons 7/6/1 and axis values; parse CLI with
-`patch("sys.argv", [...])` for defaults, `--bench`, `--no-video`,
-`--record`, `--stream`; test `format_calibration_line`.
+Assert built pipeline strings for video/audio/record/overlay/fullscreen
+variants; with `Gst` stubbed, call `VideoManager.start()` and `stop()` to
+check `parse_launch` input, PLAYING on start and NULL on stop, and call
+`handle_bus_message()` directly with a fake ERROR message to check it stops
+without raising; call `tick()` with synthetic `pygame.event` objects for
+buttons 7/6/1 and axis values; call `parse_args([...])` for defaults,
+`--bench`, `--no-video`, `--record`, `--stream` (including repeated flags)
+and `--calibrate`; test `format_calibration_line`.
 Verify: `python3 -m unittest discover -s tests -v` passes; optionally
 `python3 -m coverage run -m unittest discover -s tests && python3 -m coverage report`.
 Expected: VideoManager, sender, dispatch and calibration no longer untested.
@@ -655,18 +695,20 @@ rows: status plus both channel bars, a link/video/recording line, and a key
 legend while disarmed. `render_pango` escapes `<`, `>`, `&` before adding
 spans. The main loop updates the overlay at 10 Hz (`video_mgr.set_hud(pango)`)
 and the terminal at 10 Hz with `\033[2J\033[H` then the rows.
-Verify: tests pass; run with a local `videotestsrc` sender from section 7 and
-confirm the HUD text is visible over live video and refreshes while you move
-the stick.
+Verify: tests pass. The live `videotestsrc` check from section 7 (HUD text
+visible over video, refreshing as the stick moves) is manual — it needs a
+display and a gamepad.
 Expected: one window shows video plus status; terminal fallback shows the
 same content.
 
 **Step 11. Fit the 7" panel and fullscreen**
 Files: `gcs_gamepad.py`, `README.md`.
 Add `PANEL_SIZE = (1920, 1200)` and `HUD_FONT = "Sans 30"`. Add
-`--fullscreen`, applied by setting the `fullscreen` property when the sink
-exposes it (`Element.find_property`). Confirm letterboxing for 1280x720 and
-1920x1080 inputs.
+`--fullscreen`, applied at pipeline-parse time by emitting
+`xvimagesink name=vsink fullscreen=true` instead of `autovideosink` when the
+flag is set (section 3); do not look the property up on the
+`autovideosink` bin, which does not expose it. Confirm letterboxing for
+1280x720 and 1920x1080 inputs.
 Verify: tests pass; on the panel, run with `--fullscreen` and confirm video
 fills the 1920x1200 display with no distortion, HUD text readable from arm's
 length, window close still shuts down cleanly.
@@ -681,9 +723,9 @@ wrapper over `build_pipeline()`, and parse `--stream
 name:port:codec:kind[:display]` into the table before building pipelines.
 Each stream gets its own `GstPipeline` and thread; only a video stream with the
 `:display` flag receives the HUD overlay and the videosink.
-Verify: tests pass; `--stream rear:5602:h264:video:display` with a second local
-`videotestsrc` sender opens a second window; `--stream bogus` exits with a
-clear message.
+Verify: tests pass, including a rejected malformed spec such as
+`--stream bogus`. `--stream rear:5602:h264:video:display` with a second local
+`videotestsrc` sender opening a second window is a manual check.
 Expected: adding a camera is a table entry or one flag.
 
 **Step 13. Audio stream end to end**
@@ -692,8 +734,9 @@ Confirm the builder emits `rtpopusdepay ! opusparse ! opusdec ! audioconvert !
 audioresample ! autoaudiosink` for `kind="audio"`, and that an audio stream
 never gets a text overlay or a video sink. Document the WFB-NG transmitter
 change and the two `gst-launch-1.0` test commands.
-Verify: tests pass; the audio test sender from section 7 produces sound; the
-default run (no `--stream`) still opens only the video window.
+Verify: tests pass; the default `STREAMS` table still has one entry. The
+audio test sender from section 7 producing sound, and the default run opening
+only the video window, are manual checks.
 Expected: audio is a flag, not a code change.
 
 ---
@@ -725,8 +768,11 @@ Both directions cross WFB-NG, which presents them as plain local UDP sockets.
 The GCS therefore has no WFB-NG dependency: `wfb_tx` and `wfb_rx` are started
 separately and the GCS only sees `127.0.0.1`.
 
-Required GStreamer plugins: `gstreamer1.0-plugins-base` (udpsrc, videoconvert,
-videoscale, textoverlay via pango, audioconvert), `-good` (rtpjitterbuffer,
-rtph264depay, h264parse, matroskamux, autovideosink, rtpopusdepay, opusparse,
-opusdec), `-libav` (avdec_h264, avdec_h265), `-ugly` if the receiver uses
-x264enc for tests. Python side: `pygobject` for `gi`, `pygame`, `pymavlink`.
+Required GStreamer packages: `gstreamer1.0-plugins-base` (udpsrc,
+videoconvert, videoscale, textoverlay via Pango, audioconvert, audioresample,
+autoaudiosink, autovideosink, opusdec), `gstreamer1.0-plugins-good`
+(rtpjitterbuffer, rtph264depay, rtpopusdepay, matroskamux),
+`gstreamer1.0-plugins-bad` (h264parse, h265parse, opusparse),
+`gstreamer1.0-libav` (avdec_h264, avdec_h265), and `-ugly` if the receiver
+uses x264enc for local tests. Python side: `pygobject` for `gi`, `pygame`,
+`pymavlink`.
