@@ -19,10 +19,10 @@ per-channel slew limiting and a 500 ms watchdog.
 ## Status
 
 The script accepts `--host`, `--port`, `--calibrate`, `--bench`, `--no-video`,
-`--fullscreen` and `--record`. Video is letterboxed to the 1920x1200 panel with
-the HUD burned in by `textoverlay`; the terminal HUD is the fallback when video
-is off or GStreamer is missing. The stream table and `--stream` arrive with the
-numbered steps in `docs/design.md`.
+`--fullscreen`, `--record` and `--stream`. Video is letterboxed to the 1920x1200
+panel with the HUD burned in by `textoverlay`; the terminal HUD is the fallback
+when video is off or GStreamer is missing. Extra streams, including Opus audio,
+are `--stream` flags; the default table is still the one FPV video stream.
 
 ## Install
 
@@ -32,8 +32,9 @@ pip install pymavlink pygame pygobject
 
 `pygobject` is needed for the video window; without it the app runs with the
 terminal HUD only. GStreamer system packages: `gstreamer1.0-plugins-base`,
-`-good`, `-bad` (h264parse/h265parse live here), `-libav`, and `-ugly` if you
-use x264enc for local tests.
+`-good`, `-bad` (h264parse/h265parse/opusparse live here), `-libav`, and `-ugly`
+if you use x264enc for local tests. Opus audio also needs `rtpopusdepay` and
+`rtpjitterbuffer` from `-good`, and `opusdec` from `-base`.
 
 ## Run
 
@@ -101,8 +102,24 @@ python3 gcs_gamepad.py --stream rear:5602:h265:video:display
 ```
 
 Repeat `--stream` to add several streams at once; a spec whose name already
-exists replaces the default entry. Set the WFB-NG transmitter to send each
-stream on its own RTP port first.
+exists replaces the default entry. The WFB-NG transmitter has to send each
+stream on its own RTP port first: Opus payload 97 for audio, H264 payload 96 or
+H265 payload 98 for video.
+
+Audio streams always play through `autoaudiosink`. They open no window, get no
+HUD and are not letterboxed, so `:display` does not apply to them. They keep
+playing under `--no-video`. The app has no volume control; the GCS routes the
+stream to its default audio device.
+
+The audio flag builds exactly:
+
+```
+udpsrc port=5601 caps='application/x-rtp, media=audio, encoding-name=OPUS, payload=97'
+  ! rtpjitterbuffer latency=50 ! rtpopusdepay ! opusparse
+  ! opusdec ! audioconvert ! audioresample ! autoaudiosink
+```
+
+A bare `python3 gcs_gamepad.py` still opens one video window. Audio is opt-in.
 
 ## Tests
 
@@ -125,9 +142,13 @@ gst-launch-1.0 videotestsrc is-live=true ! "video/x-raw,width=1280,height=720" \
 gst-launch-1.0 audiotestsrc is-live=true ! opusenc ! rtpopuspay pt=97 \
   ! udpsink host=127.0.0.1 port=5601
 
-# watch what the app is sending
-python3 gcs_gamepad.py --bench
+# watch what the app is sending, with the audio stream
+python3 gcs_gamepad.py --bench --stream audio:5601:opus:audio
 ```
+
+The audio run plays the test tone through the GCS audio device. The same
+command without `--stream audio:5601:opus:audio` opens one video window and
+starts no audio sink.
 
 The 1280x720 test feed should letterbox to 1920x1200 with bars at the top and
 bottom. Repeat with a 1920x1080 source, or run `--fullscreen` on the panel, to

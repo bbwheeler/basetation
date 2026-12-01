@@ -202,13 +202,15 @@ class TestParseStreamSpec(unittest.TestCase):
         spec = mod.parse_stream_spec("rear:5602:h264:video")
         self.assertFalse(spec.display)
 
-    def test_audio_stream_always_plays(self):
+    def test_audio_stream_needs_no_display_flag(self):
         spec = mod.parse_stream_spec("audio:5601:opus:audio")
         self.assertEqual(
             (spec.name, spec.port, spec.codec, spec.kind),
             ("audio", 5601, "opus", "audio"),
         )
-        self.assertTrue(spec.display)
+        # display is video-only. Audio always plays and never asks for an
+        # overlay or a window, so the field stays False.
+        self.assertFalse(spec.display)
 
     def test_rejects_malformed_specs(self):
         for text in (
@@ -296,13 +298,32 @@ class TestBuildStreamPipeline(unittest.TestCase):
         self.assertIn("avdec_h265", s)
         self.assertIn("autovideosink sync=false", s)
 
-    def test_opus_stream_builds_the_audio_chain(self):
+    OPUS_CHAIN = (
+        "udpsrc port=5601 "
+        "caps='application/x-rtp, media=audio, encoding-name=OPUS, payload=97' "
+        "! rtpjitterbuffer latency=50 ! rtpopusdepay ! opusparse ! opusdec "
+        "! audioconvert ! audioresample ! autoaudiosink"
+    )
+
+    def test_opus_stream_is_exactly_the_documented_audio_chain(self):
         spec = mod.parse_stream_spec("audio:5601:opus:audio")
-        s = mod.build_stream_pipeline(spec)
-        self.assertIn("rtpopusdepay ! opusparse ! opusdec", s)
-        self.assertIn("audioconvert ! audioresample ! autoaudiosink", s)
-        self.assertNotIn("textoverlay", s)
-        self.assertNotIn("videosink", s)
+        self.assertEqual(mod.build_stream_pipeline(spec), self.OPUS_CHAIN)
+
+    def test_audio_ignores_hud_fullscreen_and_panel_options(self):
+        spec = mod.parse_stream_spec("audio:5601:opus:audio")
+        s = mod.build_stream_pipeline(
+            spec, hud=True, fullscreen=True, panel_size=(640, 480)
+        )
+        self.assertEqual(s, self.OPUS_CHAIN)
+
+    def test_audio_is_never_faked_even_without_display(self):
+        # Audio does not use the display field. Constructing it with
+        # display=False must still play through autoaudiosink, never fakesink.
+        s = mod.build_pipeline(
+            5601, mod.CODECS["opus"], kind="audio",
+            display=False, hud=True, fullscreen=True,
+        )
+        self.assertEqual(s, self.OPUS_CHAIN)
 
     def test_video_without_display_drops_packets_without_decoding(self):
         spec = mod.parse_stream_spec("rear:5602:h264:video")
@@ -360,6 +381,39 @@ class TestBuildStreamManagers(unittest.TestCase):
         self.assertFalse(managers["fpv"].hud)
         self.assertTrue(managers["audio"].requested)
         self.assertFalse(managers["audio"].hud)
+
+    def _start_pipelines(self, *argv, **opts):
+        """Build and start every manager with stubbed GStreamer."""
+        managers = self._managers(*argv, **opts)
+        fake_gst = MagicMock()
+        with patch.object(mod, "GSTREAMER_AVAILABLE", True), \
+             patch.object(mod, "Gst", fake_gst), \
+             patch.object(mod.threading, "Thread", return_value=MagicMock()), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            started = [mgr.start() for mgr in managers.values()]
+        built = [c.args[0] for c in fake_gst.parse_launch.call_args_list]
+        return managers, started, built
+
+    def test_documented_audio_flag_builds_only_the_audio_chain(self):
+        managers, started, built = self._start_pipelines(
+            "--stream", "audio:5601:opus:audio"
+        )
+        self.assertEqual(list(managers), ["fpv", "audio"])
+        self.assertEqual(started, [True, True])
+        self.assertEqual(built[1], TestBuildStreamPipeline.OPUS_CHAIN)
+        # The default FPV stream is unchanged: video, HUD and videosink only.
+        self.assertIn("textoverlay name=hud", built[0])
+        self.assertIn("autovideosink sync=false", built[0])
+        self.assertNotIn("autoaudiosink", built[0])
+        self.assertFalse(managers["audio"].hud)
+
+    def test_no_video_still_starts_the_audio_stream(self):
+        managers, started, built = self._start_pipelines(
+            "--stream", "audio:5601:opus:audio", video_enabled=False
+        )
+        self.assertFalse(managers["fpv"].requested)
+        self.assertEqual(started, [False, True])
+        self.assertEqual(built, [TestBuildStreamPipeline.OPUS_CHAIN])
 
     def test_undisplayed_video_stream_has_no_hud(self):
         managers = self._managers("--stream", "rear:5602:h264:video")

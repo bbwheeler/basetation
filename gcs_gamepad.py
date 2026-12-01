@@ -179,7 +179,7 @@ def trigger_range_warnings(js) -> list[str]:
             )
     return warnings
 
-# ─── GStreamer video manager ──────────────────────────────────────────────────
+# ─── GStreamer stream managers ────────────────────────────────────────────────
 
 # Section 5: every input is a stream, and one codec table describes how to
 # depacketise it. Adding a codec is one entry here; adding a stream is one
@@ -239,6 +239,10 @@ def build_pipeline(port, codec, kind="video", *, record_path=None,
     )
 
     if kind == "audio":
+        # Audio always decodes and plays. ``display``, ``hud``, ``fullscreen``
+        # and ``panel_size`` are video-only, so the audio branch never consults
+        # them: no fakesink, no overlay, no letterbox. ``autoaudiosink`` keeps
+        # its default sync so the sound card paces playback.
         chain = [codec.decoder, "audioconvert", "audioresample", "autoaudiosink"]
     elif not display:
         return f"{source} ! fakesink sync=false"
@@ -285,8 +289,9 @@ def parse_stream_spec(text: str) -> StreamSpec:
     """Parse ``NAME:PORT:CODEC:KIND[:display]`` into a StreamSpec.
 
     Raises ValueError with a one-line reason; argparse turns that into a usage
-    error. ``:display`` is video-only and enables decode plus the videosink.
-    Audio streams always decode and play, so they never take the flag.
+    error. ``display`` starts False and only the video-only ``:display`` flag
+    sets it. Audio streams always decode and play, so they never take the flag
+    and their ``display`` field stays False.
     """
     parts = text.split(":")
     if len(parts) not in (4, 5):
@@ -317,7 +322,7 @@ def parse_stream_spec(text: str) -> StreamSpec:
     if f"media={kind}" not in codec.caps:
         raise ValueError(f"stream {text!r}: codec {codec_name!r} is not a {kind} codec")
 
-    display = kind == "audio"
+    display = False
     if len(parts) == 5:
         if parts[4] != "display":
             raise ValueError(

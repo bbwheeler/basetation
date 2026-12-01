@@ -25,8 +25,9 @@ Contents
 
 ## 1. Architecture
 
-One process, three threads, one shared state object. `gcs_gamepad.py` holds
-everything.
+One process, one shared state object, and a small set of threads: the main
+loop, the MAVLink sender, and one GStreamer pipeline thread per stream.
+`gcs_gamepad.py` holds everything.
 
 ```
                         ┌──────────────────────────────┐
@@ -67,13 +68,18 @@ everything.
               └────────────────────────────────────┘
 ```
 
+Each `STREAMS` entry or `--stream` flag gets its own pipeline thread. An audio
+stream replaces the video chain with `rtpopusdepay ! opusparse ! opusdec !
+audioconvert ! audioresample ! autoaudiosink` and opens no window. The diagram
+above shows the default FPV stream.
+
 Threads:
 
 | Thread | Rate | Responsibility |
 |--------|------|----------------|
 | main | 60 Hz | pygame events, axis sampling, control math, HUD redraw |
 | `MAVLinkSender` | 64 Hz | heartbeat, RC override, failsafe |
-| `VideoManager` | event driven | GStreamer pipeline, bus errors |
+| `VideoManager` | event driven | one GStreamer pipeline and its bus, one per stream |
 
 Shared state lives in `ControllerState` (steering µs, throttle µs, armed,
 estop, last input timestamp, one `threading.Lock`). The main thread writes it,
@@ -357,6 +363,19 @@ Adding audio, in full:
 python3 gcs_gamepad.py --stream audio:5601:opus:audio
 ```
 
+That builds exactly:
+
+```
+udpsrc port=5601 caps='application/x-rtp, media=audio, encoding-name=OPUS, payload=97'
+  ! rtpjitterbuffer latency=50 ! rtpopusdepay ! opusparse
+  ! opusdec ! audioconvert ! audioresample ! autoaudiosink
+```
+
+`autoaudiosink` keeps its default clock sync, because the sound card paces
+playback. The audio branch ignores `display`, `hud`, `fullscreen` and
+`panel_size`: an audio stream never gets a `textoverlay`, a `videoscale`, a
+`fakesink` or a video sink.
+
 Adding a second camera shown in its own window:
 
 ```bash
@@ -373,7 +392,8 @@ additional streams is not exposed by the CLI (section 4); `--record` is for
 the FPV feed. An undecoded, unrecorded stream costs one `udpsrc` and a depay,
 which is acceptable.
 
-WFB-NG side: teach the transmitter to send audio on its own RTP port. The GCS
+WFB-NG side: the vehicle encodes Opus and sends RTP payload 97 to UDP 5601
+through `wfb_tx`, and `wfb_rx` forwards that port like the video port. The GCS
 needs no change beyond the `--stream` argument. Keep the default table to the
 one video stream so a bare `python3 gcs_gamepad.py` behaves as today.
 
@@ -544,6 +564,10 @@ gst-launch-1.0 videotestsrc is-live=true ! "video/x-raw,width=1280,height=720" \
 gst-launch-1.0 audiotestsrc is-live=true ! opusenc ! rtpopuspay pt=97 \
   ! udpsink host=127.0.0.1 port=5601
 ```
+
+Run the app with `--stream audio:5601:opus:audio` and expect the tone on the
+GCS audio device. Run it without the flag and expect one video window and no
+audio sink.
 
 ---
 
