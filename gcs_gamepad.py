@@ -40,6 +40,7 @@ DEFAULT_PORT        = 14550          # GCS-side WFB-NG port
 HEARTBEAT_INTERVAL  = 1.0           # seconds between heartbeats
 RC_SEND_INTERVAL    = 0.015625      # seconds between RC overrides (64 Hz)
 RC_TIMEOUT          = 0.5           # seconds without input → send neutral
+LINK_RETRY_INTERVAL = 1.0           # seconds between MAVLink connect attempts
 SYSTEM_ID           = 255           # GCS MAVLink system ID
 
 # PWM range
@@ -342,7 +343,7 @@ class ControllerState:
         self.throttle_mav  = MAV_CENTRE
         self.armed         = False
         self.estop         = False
-        self.last_input_ts = time.time()
+        self.last_input_ts = time.monotonic()
         self.lock          = threading.Lock()
 
     def safe_neutral(self):
@@ -374,30 +375,53 @@ def apply_button(state: ControllerState, index: int):
 
 # ─── MAVLink sender thread ────────────────────────────────────────────────────
 
+LINK_UP   = "up"
+LINK_DOWN = "down"
+
+
 class MAVLinkSender(threading.Thread):
+    """Sends RC overrides at 64 Hz and a heartbeat at 1 Hz on a monotonic clock.
+
+    A dead link must never kill the thread: ``connect()`` and every send report
+    failure through ``link_state``, and ``run()`` retries the connection once a
+    second until it comes back. The main thread renders ``link_state`` in the
+    HUD, so a silent sender cannot look like a live vehicle.
+    """
+
     def __init__(self, connection_str: str, state: ControllerState, no_arm: bool = False):
         super().__init__(daemon=True)
-        self.conn_str    = connection_str
-        self.state       = state
-        self.no_arm      = no_arm
-        self.mav         = None
-        self.connected   = False
-        self._stop_event = threading.Event()
+        self.conn_str        = connection_str
+        self.state           = state
+        self.no_arm          = no_arm
+        self.mav             = None
+        self.link_state      = LINK_DOWN
+        self._stop_event     = threading.Event()
+        self._next_connect   = 0.0   # monotonic deadlines
+        self._next_heartbeat = 0.0
 
-    def connect(self):
+    def connect(self) -> bool:
+        """Open the MAVLink socket; return True on success. Never raises."""
         if not PYMAVLINK_AVAILABLE:
-            raise RuntimeError("pymavlink is not available (pip install pymavlink)")
-        print(clr(f"  Connecting to vehicle at {self.conn_str} …", CYAN))
-        # ── FIX: use udpout: so pymavlink SENDS to the target rather than
-        #         binding as a server.  "udp:" binds a listener; WFB-NG never
-        #         sees anything.  "udpout:" is the correct client/sender form.
-        self.mav = mavutil.mavlink_connection(
-            self.conn_str,
-            source_system=SYSTEM_ID,
-            source_component=mavutil.mavlink.MAV_COMP_ID_MISSIONPLANNER,
-        )
-        self.connected = True
-        print(clr("  MAVLink connection established.", GREEN))
+            self.mav = None
+            self.link_state = LINK_DOWN
+            print(clr("  MAVLink unavailable (pip install pymavlink); retrying ...", RED))
+            return False
+        # ── use udpout: so pymavlink SENDS to the target rather than binding as
+        #    a server.  "udp:" binds a listener; WFB-NG never sees anything.
+        try:
+            self.mav = mavutil.mavlink_connection(
+                self.conn_str,
+                source_system=SYSTEM_ID,
+                source_component=mavutil.mavlink.MAV_COMP_ID_MISSIONPLANNER,
+            )
+        except Exception as e:
+            self.mav = None
+            self.link_state = LINK_DOWN
+            print(clr(f"  MAVLink connect to {self.conn_str} failed: {e} — retrying", RED))
+            return False
+        self.link_state = LINK_UP
+        print(clr(f"  MAVLink connection established ({self.conn_str}).", GREEN))
+        return True
 
     def send_heartbeat(self):
         self.mav.mav.heartbeat_send(
@@ -421,54 +445,88 @@ class MAVLinkSender(threading.Thread):
             0,          # ch8  – unused
         )
 
+    def _transmit(self, label: str, send) -> bool:
+        """Run one send; a failure marks the link down instead of raising."""
+        try:
+            send()
+        except Exception as e:
+            if self.link_state != LINK_DOWN:
+                print(clr(f"\n  {label} error: {e} — link down, retrying ...", RED))
+            self.link_state = LINK_DOWN
+            return False
+        self.link_state = LINK_UP
+        return True
+
+    def override_values(self, now: float) -> tuple[int, int]:
+        """The (steer, throttle) µs values this tick must send, after failsafes."""
+        with self.state.lock:
+            armed   = self.state.armed
+            estop   = self.state.estop
+            steer   = self.state.steering_mav
+            thr     = self.state.throttle_mav
+            last_in = self.state.last_input_ts
+
+        # Disarmed, estop, or no stick input for RC_TIMEOUT → neutral.
+        # --bench (no_arm) disables the input watchdog: the operator accepted
+        # that risk on a bench, and robocontrol's watchdog still protects it.
+        if estop or not armed:
+            return MAV_CENTRE, MAV_CENTRE
+        if not self.no_arm and now - last_in > RC_TIMEOUT:
+            return MAV_CENTRE, MAV_CENTRE
+        return steer, thr
+
+    def tick(self, now: float) -> None:
+        """One iteration at monotonic time ``now``: heartbeat if due, then RC.
+
+        Never raises. While there is no socket the tick only retries the
+        connection every LINK_RETRY_INTERVAL.
+        """
+        if self.mav is None:
+            if now >= self._next_connect:
+                self._next_connect = now + LINK_RETRY_INTERVAL
+                self.connect()
+            return
+
+        if now >= self._next_heartbeat:
+            self._next_heartbeat = now + HEARTBEAT_INTERVAL
+            self._transmit("Heartbeat", self.send_heartbeat)
+
+        steer, thr = self.override_values(now)
+        self._transmit("RC send", lambda: self.send_rc_override(steer, thr))
+
     def run(self):
-        self.connect()
-        last_heartbeat = 0.0
-
+        """Deadline loop: one tick per RC_SEND_INTERVAL, 64 Hz wall clock."""
+        next_send = time.monotonic()
         while not self._stop_event.is_set():
-            now = time.time()
+            now = time.monotonic()
+            self.tick(now)
+            next_send += RC_SEND_INTERVAL
+            if next_send <= now:      # fell behind: resync, do not burst
+                next_send = now + RC_SEND_INTERVAL
+            self._stop_event.wait(max(0.0, next_send - time.monotonic()))
 
-            # Heartbeat at 1 Hz
-            if now - last_heartbeat >= HEARTBEAT_INTERVAL:
-                try:
-                    self.send_heartbeat()
-                except Exception as e:
-                    print(clr(f"\n  Heartbeat error: {e}", RED))
-                last_heartbeat = now
+    def stop(self, timeout: float = 1.0):
+        """Stop the loop, then send one neutral override last and close.
 
-            # RC override at 64 Hz
-            with self.state.lock:
-                armed   = self.state.armed
-                estop   = self.state.estop
-                steer   = self.state.steering_mav
-                thr     = self.state.throttle_mav
-                last_in = self.state.last_input_ts
-
-            # RC timeout watchdog → neutral
-            # (not applied in no_arm mode — operator has accepted the risk)
-            if armed and not self.no_arm and (now - last_in > RC_TIMEOUT):
-                steer = MAV_CENTRE
-                thr   = MAV_CENTRE
-
-            if estop or not armed:
-                steer = MAV_CENTRE
-                thr   = MAV_CENTRE
-
-            try:
-                self.send_rc_override(steer, thr)
-            except Exception as e:
-                print(clr(f"\n  RC send error: {e}", RED))
-
-            time.sleep(RC_SEND_INTERVAL)
-
-    def stop(self):
+        Joining before the neutral matters: a tick still in flight could
+        otherwise re-send an armed value after the link was neutralised.
+        """
         self._stop_event.set()
-        # Send one final neutral before exit
-        if self.mav:
+        if self.is_alive():
+            self.join(timeout)
+        if self.mav is not None:
             try:
                 self.send_rc_override(MAV_CENTRE, MAV_CENTRE)
             except Exception:
                 pass
+            close = getattr(self.mav, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            self.mav = None
+        self.link_state = LINK_DOWN
 
 # ─── Calibration helper ───────────────────────────────────────────────────────
 
@@ -534,6 +592,7 @@ def render_hud(
     conn_str: str,
     no_arm: bool = False,
     video_mgr: VideoManager | None = None,
+    link_state: str = LINK_DOWN,
 ):
     with state.lock:
         steer  = state.steering_mav
@@ -563,6 +622,11 @@ def render_hud(
             YELLOW, BOLD,
         )
 
+    if link_state == LINK_UP:
+        link = clr(" ● link up ", GREEN, BOLD)
+    else:
+        link = clr(" ● link DOWN — retrying ", RED, BOLD)
+
     lines = [
         "",
         clr("  ╔══════════════════════════════════════╗", CYAN),
@@ -571,6 +635,7 @@ def render_hud(
         f"  {clr('Vehicle :', GREY)} {clr(conn_str, WHITE)}",
         f"  {clr('Gamepad :', GREY)} {clr(js_name, WHITE)}",
         f"  {clr('Status  :', GREY)} {status}",
+        f"  {clr('Link    :', GREY)} {link}",
     ]
     if rec_line:
         lines.append(rec_line)
@@ -689,10 +754,11 @@ def main():
             state.steering_mav = steer_mav
             state.throttle_mav = thr_mav
             if stick_active:
-                state.last_input_ts = time.time()
+                state.last_input_ts = time.monotonic()
 
         # ── Refresh HUD ──────────────────────────────────────────────────────
-        render_hud(state, js_name, conn_str, no_arm=no_arm, video_mgr=video_mgr)
+        render_hud(state, js_name, conn_str, no_arm=no_arm,
+                   video_mgr=video_mgr, link_state=sender.link_state)
 
         clock.tick(60)  # 60 fps UI refresh
 
