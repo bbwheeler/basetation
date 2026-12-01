@@ -3,6 +3,7 @@
 
 import os
 import sys
+import threading
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -122,6 +123,41 @@ class TestRenderHudNoVideo(unittest.TestCase):
 
         # Verify cursor-up escape sequence was called (meaning lines were counted properly)
         mock_stdout.write.assert_called()
+
+
+class TestVideoBusMessage(unittest.TestCase):
+    """handle_bus_message() is the synchronous seam for bus errors and EOS."""
+
+    def _manager(self):
+        # Bypass __init__: that would build a real pipeline and start a thread.
+        mgr = mod.VideoManager.__new__(mod.VideoManager)
+        mgr._stop_event = threading.Event()
+        return mgr
+
+    def test_eos_stops_stream(self):
+        mgr = self._manager()
+        msg = MagicMock()
+        msg.type = mod.Gst.MessageType.EOS
+        with patch.object(mod.sys, "stdout", _Stdout()):
+            self.assertFalse(mgr.handle_bus_message(msg))
+        self.assertTrue(mgr._stop_event.is_set())
+
+    def test_error_stops_stream(self):
+        mgr = self._manager()
+        msg = MagicMock()
+        msg.type = mod.Gst.MessageType.ERROR
+        msg.parse_error.return_value = ("boom", "debug info")
+        with patch.object(mod.sys, "stdout", _Stdout()):
+            self.assertFalse(mgr.handle_bus_message(msg))
+        self.assertTrue(mgr._stop_event.is_set())
+
+    def test_other_or_missing_message_continues(self):
+        mgr = self._manager()
+        self.assertTrue(mgr.handle_bus_message(None))
+        msg = MagicMock()
+        msg.type = mod.Gst.MessageType.STATE_CHANGED
+        self.assertTrue(mgr.handle_bus_message(msg))
+        self.assertFalse(mgr._stop_event.is_set())
 
 
 class TestUtilityFunctions(unittest.TestCase):

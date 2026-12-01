@@ -3,8 +3,6 @@
 GCS Gamepad Controller — MAVLink RC Override via Gamepad
 """
 
-__version__ = "0.1.0"
-
 import sys
 import time
 import argparse
@@ -29,7 +27,7 @@ except ImportError:
 try:
     import gi
     gi.require_version('Gst', '1.0')
-    from gi.repository import Gst, GstVideo
+    from gi.repository import Gst
     GSTREAMER_AVAILABLE = True
 except (ImportError, ValueError):
     GSTREAMER_AVAILABLE = False
@@ -167,9 +165,6 @@ class VideoManager:
         if not self.pipeline:
             return
 
-        # autovideosink handle (for potential future adjustments)
-        self.sink = self.pipeline.get_by_name('autovideosink')
-
         self.enabled   = True
         self.running   = True
         print(clr(f"  FPV video display + recording to {self.output_file_str}", GREEN))
@@ -177,31 +172,34 @@ class VideoManager:
         # ── GStreamer worker thread ────────────────────────────────────────
         def _run():
             self.pipeline.set_state(Gst.State.PLAYING)
-            bus     = self.pipeline.get_bus()
+            bus = self.pipeline.get_bus()
             while not self._stop_event.is_set():
-                msg = bus.timed_pop_wait(Gst.CLOCK_TIME_NONE)
-                if msg is None:
-                    continue
-                if msg.type == Gst.MessageType.EOS:
-                    print(clr("\n  [Video] Feed ended (EOS).", RED))
-                    self._stop_event.set()
+                msg = bus.timed_pop_filtered(
+                    50 * Gst.MSECOND,
+                    Gst.MessageType.ERROR | Gst.MessageType.EOS,
+                )
+                if not self.handle_bus_message(msg):
                     break
-                if msg.type == Gst.MessageType.ERROR:
-                    err, debug = msg.parse_error()
-                    print(
-                        clr(f"\n  [Video] Pipeline error: {err} — {debug}", RED)
-                    )
-                    self._stop_event.set()
-                    break
-                time.sleep(0.1)
-            # Flush & cleanup when stopping
-            self.pipeline.set_state(Gst.State.FLUSHING)
-            bus.drain()
             self.pipeline.set_state(Gst.State.NULL)
             print("[VideoThread] Video loop stopped.")
 
         self.thread = threading.Thread(target=_run, daemon=True)
         self.thread.start()
+
+    def handle_bus_message(self, msg) -> bool:
+        """Handle one bus message; return False when the stream is finished."""
+        if msg is None:
+            return True
+        if msg.type == Gst.MessageType.EOS:
+            print(clr("\n  [Video] Feed ended (EOS).", RED))
+            self._stop_event.set()
+            return False
+        if msg.type == Gst.MessageType.ERROR:
+            err, debug = msg.parse_error()
+            print(clr(f"\n  [Video] Pipeline error: {err} — {debug}", RED))
+            self._stop_event.set()
+            return False
+        return True
 
     def stop(self):
         if not self.enabled or not self.running:
@@ -294,7 +292,7 @@ class MAVLinkSender(threading.Thread):
                     print(clr(f"\n  Heartbeat error: {e}", RED))
                 last_heartbeat = now
 
-            # RC override at 20 Hz
+            # RC override at 64 Hz
             with self.state.lock:
                 armed   = self.state.armed
                 estop   = self.state.estop
@@ -527,8 +525,6 @@ def main():
                         state.throttle_mav = MAV_CENTRE
 
         # ── Read axes ────────────────────────────────────────────────────────
-        pygame.event.pump()
-
         raw_steer = js.get_axis(AXIS_STEER) if js.get_numaxes() >= AXIS_STEER else 0.0
 
         # Triggers typically report -1 (released) to +1 (fully pressed)
