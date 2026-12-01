@@ -126,6 +126,159 @@ class TestRenderHudNoVideo(unittest.TestCase):
         mock_stdout.write.assert_called()
 
 
+class _FakeJoystick:
+    """Headless pygame joystick stand-in exposing only the axis API."""
+
+    def __init__(self, axes):
+        self._axes = list(axes)
+
+    def get_numaxes(self):
+        return len(self._axes)
+
+    def get_axis(self, index):
+        return self._axes[index]  # raises IndexError, like pygame
+
+
+class TestAxisGuards(unittest.TestCase):
+    """A pad with fewer axes must not raise, and missing axes read neutral."""
+
+    def test_axis_or_reads_present_axis(self):
+        js = _FakeJoystick([0.5, 0.0, 0.0, 0.0, 0.75])
+        self.assertEqual(mod.axis_or(js, 4, -1.0), 0.75)
+
+    def test_axis_or_returns_default_when_axis_missing(self):
+        js = _FakeJoystick([0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(mod.axis_or(js, 4, -1.0), -1.0)
+
+    def test_four_axis_pad_is_neutral_and_does_not_raise(self):
+        js = _FakeJoystick([0.0, 0.0, 0.0, 0.0])
+        steer, thr, active = mod.read_controls(js)
+        self.assertEqual((steer, thr), (mod.MAV_CENTRE, mod.MAV_CENTRE))
+        self.assertFalse(active)
+
+    def test_five_axis_pad_ignores_missing_reverse_trigger(self):
+        js = _FakeJoystick([0.0, 0.0, 0.0, 0.0, -1.0])
+        self.assertEqual(mod.read_controls(js)[1], mod.MAV_CENTRE)
+
+    def test_full_pad_still_drives_both_channels(self):
+        js = _FakeJoystick([1.0, 0.0, 0.0, 0.0, 1.0, -1.0])
+        steer, thr, active = mod.read_controls(js)
+        self.assertEqual(steer, mod.MAV_MAX)
+        self.assertGreater(thr, mod.MAV_CENTRE)
+        self.assertTrue(active)
+
+
+class TestMappingTable(unittest.TestCase):
+    """AXES and BUTTONS are the single source for dispatch and the legend."""
+
+    def test_axes_table(self):
+        self.assertEqual(mod.AXES, {"steer": 0, "forward": 4, "reverse": 5})
+
+    def test_buttons_table(self):
+        self.assertEqual(
+            [entry[0] for entry in mod.BUTTONS.values()], [7, 6, 1]
+        )
+        self.assertEqual(
+            [entry[1] for entry in mod.BUTTONS.values()], ["R1", "L1", "B"]
+        )
+
+    def test_apply_button_arm(self):
+        state = mod.ControllerState()
+        self.assertEqual(mod.apply_button(state, 7), "arm")
+        self.assertTrue(state.armed)
+        self.assertFalse(state.estop)
+
+    def test_apply_button_disarm_neutralises(self):
+        state = mod.ControllerState()
+        state.armed = True
+        state.steering_mav = 2000
+        state.throttle_mav = 1200
+        self.assertEqual(mod.apply_button(state, 6), "disarm")
+        self.assertFalse(state.armed)
+        self.assertEqual(
+            (state.steering_mav, state.throttle_mav),
+            (mod.MAV_CENTRE, mod.MAV_CENTRE),
+        )
+
+    def test_apply_button_estop_latches_until_arm(self):
+        state = mod.ControllerState()
+        state.armed = True
+        self.assertEqual(mod.apply_button(state, 1), "estop")
+        self.assertTrue(state.estop)
+        self.assertFalse(state.armed)
+        mod.apply_button(state, 7)
+        self.assertFalse(state.estop)
+
+    def test_apply_button_unknown_index_is_ignored(self):
+        state = mod.ControllerState()
+        self.assertIsNone(mod.apply_button(state, 3))
+        self.assertFalse(state.armed)
+        self.assertFalse(state.estop)
+
+
+class TestHudLegend(unittest.TestCase):
+    """The legend is generated from BUTTONS, so it cannot name other keys."""
+
+    def test_legend_rows_come_from_buttons_table(self):
+        rows = "\n".join(mod.legend_rows())
+        for index, label, action in mod.BUTTONS.values():
+            self.assertIn(f"button {index}", rows)
+            self.assertIn(label, rows)
+            self.assertIn(action, rows)
+        self.assertNotIn("START", rows)
+        self.assertNotIn("BACK", rows)
+
+    def test_render_hud_prints_legend_rows(self):
+        out = _Stdout()
+        with patch.object(mod.sys, "stdout", out):
+            mod.render_hud(
+                mod.ControllerState(), "TestGamepad", "udpout:127.0.0.1:14550"
+            )
+        rendered = out.text()
+        for row in mod.legend_rows():
+            self.assertIn(row.strip(), rendered)
+
+
+class TestTriggerRangeCheck(unittest.TestCase):
+    """A driver reporting 0..1 turns "released" into half throttle."""
+
+    def test_standard_minus_one_to_one_pad_is_silent(self):
+        js = _FakeJoystick([0.0, 0.0, 0.0, 0.0, -1.0, -1.0])
+        self.assertEqual(mod.trigger_range_warnings(js), [])
+
+    def test_zero_to_one_driver_is_warned_for_both_triggers(self):
+        js = _FakeJoystick([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        warnings = mod.trigger_range_warnings(js)
+        self.assertEqual(len(warnings), 2)
+        for warning in warnings:
+            self.assertIn("calibrate", warning.lower())
+
+    def test_missing_trigger_axes_are_silent(self):
+        js = _FakeJoystick([0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(mod.trigger_range_warnings(js), [])
+
+
+class TestRenderHudRecording(unittest.TestCase):
+    """render_hud(video_mgr=...) reaches the recording line."""
+
+    def test_recording_line_shows_saved_file_name(self):
+        out = _Stdout()
+        mock_vm = MagicMock(spec=mod.VideoManager)
+        mock_vm.enabled = True
+        mock_vm.running = False
+        mock_vm.output_file_str = "/tmp/test_recording_2026.mkv"
+
+        with patch.object(mod.sys, "stdout", out):
+            mod.render_hud(
+                mod.ControllerState(), "TestGamepad", "udpout:127.0.0.1:14550",
+                video_mgr=mock_vm,
+            )
+
+        rendered = out.text()
+        self.assertIn("test_recording_2026.mkv", rendered)
+        self.assertIn("[SAVED]", rendered)
+
+
 class TestVideoBusMessage(unittest.TestCase):
     """handle_bus_message() is the synchronous seam for bus errors and EOS."""
 

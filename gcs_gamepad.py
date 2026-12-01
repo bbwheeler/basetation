@@ -54,14 +54,28 @@ STICK_DEADZONE = 0.08
 STEERING_EXPO  = 0.5
 THROTTLE_EXPO  = 0.5
 
-# Axis / button indices
-AXIS_STEER    = 0   # Left stick X
-AXIS_FORWARD       = 4   # Right trigger  (trigger mode, forward)
-AXIS_REVERSE       = 5   # Left trigger   (trigger mode, reverse)
+# Gamepad mapping. One table feeds both button dispatch and the on-screen
+# legend, so the two can never drift apart. BUTTONS entries are
+# (index, label on the pad, action shown in the legend).
+AXES = {
+    "steer":   0,   # Left stick X
+    "forward": 4,   # Right trigger, forward
+    "reverse": 5,   # Left trigger, reverse
+}
 
-BTN_ARM       = 7   # Right Shoulder
-BTN_DISARM    = 6   # Left Shoulder
-BTN_ESTOP     = 1   # B
+BUTTONS = {
+    "arm":    (7, "R1", "Arm"),
+    "disarm": (6, "L1", "Disarm"),
+    "estop":  (1, "B",  "Emergency STOP"),
+}
+
+BUTTONS_BY_INDEX = {
+    index: action for action, (index, _label, _text) in BUTTONS.items()
+}
+
+# Trigger axes must rest at -1.0 (SDL2/pygame convention). A driver that
+# reports 0..1 would map "released" to half throttle.
+TRIGGER_REST_MAX = 0.3
 
 # ─── ANSI colour helpers ──────────────────────────────────────────────────────
 
@@ -119,6 +133,43 @@ def mav_bar(pwm: int, width: int = 20) -> str:
     filled = int(ratio * width)
     bar = "█" * filled + "░" * (width - filled)
     return f"[{bar}]"
+
+def axis_or(js, index: int, default: float) -> float:
+    """Read axis ``index``, or ``default`` when the pad has too few axes.
+
+    pygame raises ``IndexError`` for a missing axis; a pad with four axes is
+    common enough that the main loop must not die on it.
+    """
+    return js.get_axis(index) if js.get_numaxes() > index else default
+
+def read_controls(js):
+    """Sample the sticks; return (steering µs, throttle µs, stick active)."""
+    raw_steer = axis_or(js, AXES["steer"], 0.0)
+    # Triggers rest at -1.0 and are normalised to 0..1.
+    forward = (axis_or(js, AXES["forward"], -1.0) + 1.0) / 2.0
+    reverse = (axis_or(js, AXES["reverse"], -1.0) + 1.0) / 2.0
+
+    steer_mav = axis_to_mav(raw_steer, expo=STEERING_EXPO)
+    thr_mav = trigger_to_mav(forward, reverse, expo=THROTTLE_EXPO)
+    active = (
+        abs(apply_deadzone(raw_steer, STICK_DEADZONE)) > 0
+        or thr_mav != MAV_CENTRE
+    )
+    return steer_mav, thr_mav, active
+
+def trigger_range_warnings(js) -> list[str]:
+    """Warn about triggers that do not rest at -1.0 (a 0..1 driver is unsafe)."""
+    warnings = []
+    for name in ("forward", "reverse"):
+        raw = axis_or(js, AXES[name], -1.0)
+        normalized = (raw + 1.0) / 2.0
+        if normalized > TRIGGER_REST_MAX:
+            warnings.append(
+                f"  WARNING: {name} trigger rests at {raw:+.2f} "
+                f"(normalised {normalized:.2f}), expected -1.00 — "
+                "run --calibrate."
+            )
+    return warnings
 
 # ─── GStreamer video manager ──────────────────────────────────────────────────
 
@@ -299,6 +350,28 @@ class ControllerState:
             self.steering_mav = MAV_CENTRE
             self.throttle_mav = MAV_CENTRE
 
+
+def apply_button(state: ControllerState, index: int):
+    """Apply one button press from BUTTONS; return the action name or None."""
+    action = BUTTONS_BY_INDEX.get(index)
+    if action is None:
+        return None
+    with state.lock:
+        if action == "arm":
+            state.armed = True
+            state.estop = False
+        elif action == "disarm":
+            state.armed = False
+            state.estop = False
+            state.steering_mav = MAV_CENTRE
+            state.throttle_mav = MAV_CENTRE
+        elif action == "estop":
+            state.estop = True
+            state.armed = False
+            state.steering_mav = MAV_CENTRE
+            state.throttle_mav = MAV_CENTRE
+    return action
+
 # ─── MAVLink sender thread ────────────────────────────────────────────────────
 
 class MAVLinkSender(threading.Thread):
@@ -440,6 +513,21 @@ def run_calibration():
 # ─── HUD display ─────────────────────────────────────────────────────────────
 
 
+def legend_rows() -> list[str]:
+    """Control legend, generated from AXES and BUTTONS so it cannot drift."""
+    entries = [
+        (f"axis {AXES['steer']}", "Steering"),
+        (f"axes {AXES['reverse']}/{AXES['forward']}", "Throttle reverse / forward"),
+    ]
+    entries += [
+        (f"button {index} ({label})", action)
+        for index, label, action in BUTTONS.values()
+    ]
+    entries.append(("Ctrl+C", "Quit"))
+    width = max(len(left) for left, _ in entries)
+    return [f"   {left:<{width}}  → {action}" for left, action in entries]
+
+
 def render_hud(
     state: ControllerState,
     js_name: str,
@@ -469,7 +557,11 @@ def render_hud(
     elif armed:
         status = clr(" ● ARMED ", GREEN, BOLD)
     else:
-        status = clr(" ○ DISARMED — press START to arm! ", YELLOW, BOLD)
+        arm_index, arm_label, _ = BUTTONS["arm"]
+        status = clr(
+            f" ○ DISARMED — press {arm_label} (button {arm_index}) to arm! ",
+            YELLOW, BOLD,
+        )
 
     lines = [
         "",
@@ -488,12 +580,7 @@ def render_hud(
         f"  {clr('Throttle ', GREY)}CH3  {clr(f'{thr:4d}µs',   YELLOW)}  {mav_bar(thr)}",
         "",
         clr("  Controls:", GREY),
-        clr("   Left stick X          → Steering", GREY),
-        clr("   LT (reverse) / RT (forward) → Throttle", GREY),
-        clr("   START / Options       → Arm", GREY),
-        clr("   BACK  / Share         → Disarm", GREY),
-        clr("   B / Circle            → Emergency STOP", GREY),
-        clr("   Ctrl+C                → Quit", GREY),
+        *[clr(row, GREY) for row in legend_rows()],
         "",
     ])
 
@@ -554,6 +641,9 @@ def main():
     print(clr(f"\n  Gamepad detected: {js_name}", GREEN))
     print(clr(f"  Axes: {js.get_numaxes()}   Buttons: {js.get_numbuttons()}\n", GREY))
 
+    for warning in trigger_range_warnings(js):
+        print(clr(warning, YELLOW))
+
     conn_str = f"udpout:{args.host}:{args.port}"
 
     # ── State & sender ───────────────────────────────────────────────────────
@@ -588,52 +678,21 @@ def main():
                 shutdown()
 
             elif event.type == pygame.JOYBUTTONDOWN:
-                if event.button == BTN_ESTOP:
-                    with state.lock:
-                        state.estop    = True
-                        state.armed    = False
-                        state.steering_mav = MAV_CENTRE
-                        state.throttle_mav = MAV_CENTRE
+                action = apply_button(state, event.button)
+                if action == "estop":
                     print(clr("\n  ⚠  EMERGENCY STOP", RED, BOLD))
 
-                elif event.button == BTN_ARM:
-                    with state.lock:
-                        state.armed = True
-                        state.estop = False
-
-                elif event.button == BTN_DISARM:
-                    with state.lock:
-                        state.armed = False
-                        state.estop = False
-                        state.steering_mav = MAV_CENTRE
-                        state.throttle_mav = MAV_CENTRE
-
         # ── Read axes ────────────────────────────────────────────────────────
-        raw_steer = js.get_axis(AXIS_STEER) if js.get_numaxes() >= AXIS_STEER else 0.0
-
-        # Triggers typically report -1 (released) to +1 (fully pressed)
-        # Normalise to 0..1
-        raw_rt = js.get_axis(AXIS_FORWARD) if js.get_numaxes() >= AXIS_FORWARD else -1.0
-        raw_lt = js.get_axis(AXIS_REVERSE) if js.get_numaxes() >= AXIS_REVERSE else -1.0
-        fwd = (raw_rt + 1.0) / 2.0   # 0 (released) → 1 (floored)
-        rev = (raw_lt + 1.0) / 2.0
-        thr_mav = trigger_to_mav(fwd, rev, expo=THROTTLE_EXPO)
-
-        steer_mav = axis_to_mav(raw_steer, expo=STEERING_EXPO)
+        steer_mav, thr_mav, stick_active = read_controls(js)
 
         with state.lock:
             state.steering_mav = steer_mav
             state.throttle_mav = thr_mav
-
-            stick_active = (
-                abs(apply_deadzone(raw_steer, STICK_DEADZONE)) > 0
-                or thr_mav != MAV_CENTRE
-            )
             if stick_active:
                 state.last_input_ts = time.time()
 
         # ── Refresh HUD ──────────────────────────────────────────────────────
-        render_hud(state, js_name, conn_str, no_arm=no_arm)
+        render_hud(state, js_name, conn_str, no_arm=no_arm, video_mgr=video_mgr)
 
         clock.tick(60)  # 60 fps UI refresh
 
