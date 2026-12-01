@@ -1,2 +1,122 @@
 # basetation
-Base Station for Robots
+
+Ground station for a WFB-NG linked RC vehicle. A gamepad drives the vehicle
+over a long-range WiFi broadcast link while the FPV video feed is displayed on
+a 7" panel.
+
+## What it does
+
+- Reads a gamepad with pygame and sends MAVLink `RC_CHANNELS_OVERRIDE` at
+  64 Hz to the vehicle relay: ch1 steering, ch3 throttle, 1000–2000 µs.
+- Shows the H264 FPV feed from WFB-NG, letterboxed to the 7" 1920x1200 panel,
+  with a HUD (armed state, stick positions, link and recording status).
+- Optionally records the feed to Matroska.
+
+Vehicle side is [robocontrol](https://git.wheeli.ca/brian/robocontrol): a
+Raspberry Pi with a PCA9685 that turns ch1/ch3 into servo and ESC pulses with
+per-channel slew limiting and a 500 ms watchdog.
+
+## Status
+
+The script today accepts `--host`, `--port`, `--calibrate` and `--no-arm` (the
+old name for `--bench`). Video opens in its own GStreamer window next to an
+ANSI terminal HUD. The flags below, the single-window HUD, the 1920x1200
+letterboxing and the stream table arrive with the numbered steps in
+`docs/design.md`; none of that code exists yet.
+
+## Install
+
+```bash
+pip install pymavlink pygame pygobject
+```
+
+`pygobject` is needed for the video window; without it the app runs with the
+terminal HUD only. GStreamer system packages: `gstreamer1.0-plugins-base`,
+`-good`, `-libav` (and `-ugly` if you use x264enc for local tests).
+
+## Run
+
+```bash
+python3 gcs_gamepad.py                  # normal operation
+python3 gcs_gamepad.py --calibrate      # show live axis/button numbers
+python3 gcs_gamepad.py --bench          # sticks live immediately, bench only
+python3 gcs_gamepad.py --no-video       # terminal HUD only
+python3 gcs_gamepad.py --fullscreen     # fullscreen video window
+python3 gcs_gamepad.py --record ./rec   # also write ./rec/<timestamp>.mkv
+python3 gcs_gamepad.py --host 10.0.0.7 --port 14550
+```
+
+Defaults connect to `udpout:127.0.0.1:14550`, which is where `wfb_tx` listens
+on the ground station.
+
+## Controls
+
+| Input | Action |
+|-------|--------|
+| Left stick X | Steering (ch1) |
+| Right trigger | Throttle forward (ch3) |
+| Left trigger | Throttle reverse (ch3) |
+| Right shoulder (button 7) | Arm |
+| Left shoulder (button 6) | Disarm |
+| B / Circle (button 1) | Emergency stop |
+| Ctrl+C | Quit (sends neutral first) |
+
+Steering and throttle use an 8% deadzone and a half-cubic expo curve. The GCS
+does no smoothing beyond that: robocontrol rate-limits every channel, and a
+second filter would only add lag.
+
+Check an unfamiliar gamepad with `--calibrate` before driving. Triggers must
+report -1 released to +1 pressed (SDL2 default); the app warns at startup if
+they look inverted or offset.
+
+## WFB-NG expectations
+
+| Purpose | Address | Format |
+|---------|---------|--------|
+| Control out | `udpout:127.0.0.1:14550` | MAVLink v2 |
+| FPV video in | `udp:0.0.0.0:5600` | H264 RTP, payload 96 |
+| Audio in (optional) | `udp:0.0.0.0:5601` | Opus RTP, payload 97 |
+| Second camera (optional) | `udp:0.0.0.0:5602` | H264 RTP, payload 96 |
+
+Start `wfb_tx` and `wfb_rx` yourself; the app only sees local UDP sockets and
+does not care how the link is configured. `udpout:` matters: `udp:` would bind
+a listener that WFB-NG never writes to.
+
+Extra streams need one flag, no code change:
+
+```bash
+python3 gcs_gamepad.py --stream audio:5601:opus:audio
+python3 gcs_gamepad.py --stream rear:5602:h264:video:display
+python3 gcs_gamepad.py --stream rear:5602:h265:video:display
+```
+
+Set the WFB-NG transmitter to send each stream on its own RTP port first.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+No gamepad, GStreamer, or network needed. See `docs/design.md` for the
+architecture, the stream model, and the implementation plan.
+
+## Bench smoke test (no WFB-NG)
+
+```bash
+# fake FPV feed
+gst-launch-1.0 videotestsrc is-live=true ! "video/x-raw,width=1280,height=720" \
+  ! x264enc tune=zerolatency ! rtph264pay pt=96 config-interval=1 \
+  ! udpsink host=127.0.0.1 port=5600
+
+# fake audio feed
+gst-launch-1.0 audiotestsrc is-live=true ! opusenc ! rtpopuspay pt=97 \
+  ! udpsink host=127.0.0.1 port=5601
+
+# watch what the app is sending
+python3 gcs_gamepad.py --bench
+```
+
+## License
+
+See `LICENSE`.
