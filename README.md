@@ -18,11 +18,11 @@ per-channel slew limiting and a 500 ms watchdog.
 
 ## Status
 
-The script today accepts `--host`, `--port`, `--calibrate` and `--no-arm` (the
-old name for `--bench`). Video opens in its own GStreamer window next to an
-ANSI terminal HUD. The flags below, the single-window HUD, the 1920x1200
-letterboxing and the stream table arrive with the numbered steps in
-`docs/design.md`; none of that code exists yet.
+The script today accepts `--host`, `--port`, `--calibrate`, `--bench`,
+`--no-video` and `--record`. Video opens in its own GStreamer window next to an
+ANSI terminal HUD. The single-window HUD, the 1920x1200 letterboxing and the
+stream table arrive with the numbered steps in `docs/design.md`; none of that
+code exists yet.
 
 ## Install
 

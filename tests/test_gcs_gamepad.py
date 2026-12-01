@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -412,6 +413,191 @@ class TestParseArgs(unittest.TestCase):
         args = mod.parse_args(["--record", "/tmp/rec"])
         self.assertEqual(args.record, "/tmp/rec")
 
+    def test_bench_flag(self):
+        self.assertFalse(mod.parse_args([]).bench)
+        self.assertTrue(mod.parse_args(["--bench"]).bench)
+
+    def test_no_arm_flag_is_gone(self):
+        err = _Stdout()
+        with patch.object(mod.sys, "stderr", err), self.assertRaises(SystemExit):
+            mod.parse_args(["--no-arm"])
+        self.assertIn("--no-arm", err.text())
+
+    def test_help_lists_the_documented_flags(self):
+        out = _Stdout()
+        with patch.object(mod.sys, "stdout", out), self.assertRaises(SystemExit):
+            mod.parse_args(["--help"])
+        help_text = out.text()
+        for flag in ("--host", "--port", "--no-video", "--record",
+                     "--bench", "--calibrate"):
+            self.assertIn(flag, help_text)
+        self.assertNotIn("--no-arm", help_text)
+
+
+class _FakeSender:
+    """The one attribute tick() reads from hud_ctx["sender"]."""
+
+    def __init__(self, link_state=mod.LINK_UP):
+        self.link_state = link_state
+
+
+def _hud_ctx(sender=None, bench=False):
+    return {
+        "js_name":  "TestGamepad",
+        "conn_str": "udpout:127.0.0.1:14550",
+        "bench":    bench,
+        "sender":   sender if sender is not None else _FakeSender(),
+    }
+
+
+def _event(type_, **kwargs):
+    return types.SimpleNamespace(type=type_, **kwargs)
+
+
+class TestTick(unittest.TestCase):
+    """tick() is the whole loop body: events, axes, HUD refresh, quit."""
+
+    NEUTRAL_AXES = (0.0, 0.0, 0.0, 0.0, -1.0, -1.0)
+
+    def _tick(self, events=(), axes=None, state=None, bench=False,
+              link_state=mod.LINK_UP):
+        state = state if state is not None else mod.ControllerState()
+        js = _FakeJoystick(self.NEUTRAL_AXES if axes is None else axes)
+        video_mgr = MagicMock(enabled=False, running=False)
+        out = _Stdout()
+        with patch.object(mod.sys, "stdout", out):
+            keep_running = mod.tick(
+                list(events), js, state, video_mgr,
+                _hud_ctx(_FakeSender(link_state), bench),
+            )
+        return keep_running, state, out
+
+    def test_arm_button_arms(self):
+        keep_running, state, _out = self._tick(
+            [_event(mod.pygame.JOYBUTTONDOWN, button=7)]
+        )
+        self.assertTrue(keep_running)
+        self.assertTrue(state.armed)
+
+    def test_disarm_button_disarms_and_neutralises(self):
+        state = mod.ControllerState()
+        state.armed = True
+        state.steering_mav = 2000
+        state.throttle_mav = 1100
+        _, state, _out = self._tick(
+            [_event(mod.pygame.JOYBUTTONDOWN, button=6)], state=state
+        )
+        self.assertFalse(state.armed)
+        self.assertEqual(
+            (state.steering_mav, state.throttle_mav),
+            (mod.MAV_CENTRE, mod.MAV_CENTRE),
+        )
+
+    def test_estop_button_latches_and_warns(self):
+        state = mod.ControllerState()
+        state.armed = True
+        _, state, out = self._tick(
+            [_event(mod.pygame.JOYBUTTONDOWN, button=1)], state=state
+        )
+        self.assertTrue(state.estop)
+        self.assertFalse(state.armed)
+        self.assertIn("EMERGENCY STOP", out.text())
+
+    def test_unmapped_button_is_ignored(self):
+        _, state, _out = self._tick([_event(mod.pygame.JOYBUTTONDOWN, button=3)])
+        self.assertFalse(state.armed)
+        self.assertFalse(state.estop)
+
+    def test_axes_reach_the_state(self):
+        _, state, _out = self._tick(axes=(1.0, 0.0, 0.0, 0.0, 1.0, -1.0))
+        self.assertEqual(state.steering_mav, mod.MAV_MAX)
+        self.assertGreater(state.throttle_mav, mod.MAV_CENTRE)
+
+    def test_live_sticks_refresh_the_watchdog_timestamp(self):
+        state = mod.ControllerState()
+        state.last_input_ts = 1.0
+        with patch.object(mod.time, "monotonic", return_value=777.0):
+            _, state, _out = self._tick(
+                axes=(1.0, 0.0, 0.0, 0.0, -1.0, -1.0), state=state
+            )
+        self.assertEqual(state.last_input_ts, 777.0)
+
+    def test_centred_sticks_leave_the_watchdog_timestamp_alone(self):
+        state = mod.ControllerState()
+        state.last_input_ts = 1.0
+        _, state, _out = self._tick(state=state)
+        self.assertEqual(state.last_input_ts, 1.0)
+
+    def test_quit_event_ends_the_loop(self):
+        keep_running, _state, _out = self._tick([_event(mod.pygame.QUIT)])
+        self.assertFalse(keep_running)
+
+    def test_hud_reports_the_sender_link_state(self):
+        _, _state, out = self._tick(link_state=mod.LINK_UP)
+        self.assertIn("link up", out.text())
+
+    def test_hud_reports_a_down_link(self):
+        _, _state, out = self._tick(link_state=mod.LINK_DOWN)
+        self.assertIn("link DOWN", out.text())
+
+    def test_bench_flag_is_visible_in_the_hud(self):
+        state = mod.ControllerState()
+        state.armed = True
+        _, _state, out = self._tick(bench=True, state=state)
+        self.assertIn("--bench", out.text())
+
+
+class TestShutdown(unittest.TestCase):
+    """One shutdown path, one order: neutral, sender, video, pygame, exit 0."""
+
+    def _run(self, reason="unit test"):
+        order = []
+        state = MagicMock()
+        state.safe_neutral.side_effect = lambda: order.append("neutral")
+        sender = MagicMock()
+        sender.stop.side_effect = lambda: order.append("sender")
+        video_mgr = MagicMock()
+        video_mgr.stop.side_effect = lambda: order.append("video")
+        out = _Stdout()
+        with patch.object(mod.pygame, "quit",
+                          side_effect=lambda: order.append("pygame")), \
+             patch.object(mod.sys, "stdout", out), \
+             patch.object(mod.sys, "exit", side_effect=SystemExit) as exit_mock:
+            with self.assertRaises(SystemExit):
+                mod.shutdown(state, sender, video_mgr, reason)
+        return order, out.text(), exit_mock
+
+    def test_neutral_sender_video_pygame_then_exit_zero(self):
+        order, _output, exit_mock = self._run()
+        self.assertEqual(order, ["neutral", "sender", "video", "pygame"])
+        exit_mock.assert_called_once_with(0)
+
+    def test_reason_reaches_the_log(self):
+        _order, output, _exit = self._run("window closed")
+        self.assertIn("window closed", output)
+
+
+class TestVideoManagerFinished(unittest.TestCase):
+    """A dead feed is pollable from the main loop without touching a thread."""
+
+    def test_unstarted_manager_is_not_finished(self):
+        self.assertFalse(mod.VideoManager().finished())
+
+    def test_disabled_manager_is_never_finished(self):
+        mgr = mod.VideoManager(enabled=False)
+        mgr._stop_event.set()
+        self.assertFalse(mgr.finished())
+
+    def test_eos_marks_the_stream_finished(self):
+        mgr = mod.VideoManager.__new__(mod.VideoManager)
+        mgr._stop_event = threading.Event()
+        mgr.enabled = True
+        msg = MagicMock()
+        msg.type = mod.Gst.MessageType.EOS
+        with patch.object(mod.sys, "stdout", _Stdout()):
+            mgr.handle_bus_message(msg)
+        self.assertTrue(mgr.finished())
+
 
 class TestVideoManagerLifecycle(unittest.TestCase):
     """__init__ stores configuration; start() builds and runs the pipeline."""
@@ -508,7 +694,7 @@ class _FakeMav:
         self.events.append(("close",))
 
 
-def _connected_sender(armed=True, no_arm=False, last_input=100.0,
+def _connected_sender(armed=True, bench=False, last_input=100.0,
                       steer=1900, throttle=1700):
     """A sender with a fake socket attached, no thread, monotonic deadline 0."""
     state = mod.ControllerState()
@@ -516,7 +702,7 @@ def _connected_sender(armed=True, no_arm=False, last_input=100.0,
     state.steering_mav = steer
     state.throttle_mav = throttle
     state.last_input_ts = last_input
-    sender = mod.MAVLinkSender("udpout:127.0.0.1:14550", state, no_arm=no_arm)
+    sender = mod.MAVLinkSender("udpout:127.0.0.1:14550", state, bench=bench)
     fake = _FakeMav()
     sender.mav = fake
     sender.link_state = mod.LINK_UP
@@ -618,7 +804,7 @@ class TestSenderTick(unittest.TestCase):
         self.assertEqual(fake.rc[-1], (mod.MAV_CENTRE, mod.MAV_CENTRE))
 
     def test_bench_mode_disables_the_watchdog(self):
-        sender, _state, fake = _connected_sender(no_arm=True, last_input=0.0)
+        sender, _state, fake = _connected_sender(bench=True, last_input=0.0)
         sender.tick(500.0)
         self.assertEqual(fake.rc[-1], (1900, 1700))
 

@@ -49,7 +49,7 @@ button, and disables the 0.5 s input watchdog. Use it only on a bench.
   video by `textoverlay`, built by `build_stream_pipeline()`; the CLI flags
   listed above (`--no-video`, `--fullscreen`, `--record`, `--stream`,
   `--bench`) land with those steps. The script today accepts `--host`,
-  `--port`, `--calibrate`, and `--no-arm`.
+  `--port`, `--calibrate`, `--bench`, `--no-video` and `--record`.
 - Panels are 1920x1200. Target: video letterboxed to that size with a HUD font
   sized for it (see `docs/design.md` section 3). Today the video window has no
   size or position control.

@@ -324,6 +324,16 @@ class VideoManager:
             return False
         return True
 
+    def finished(self) -> bool:
+        """True once the bus loop has stopped on EOS or an error.
+
+        The main loop polls this to route a dead video feed through the one
+        shutdown path. A manager that never started (``--no-video``, no
+        GStreamer) is not "finished": it never ran, and the terminal HUD is
+        the whole display.
+        """
+        return self.enabled and self._stop_event.is_set()
+
     def stop(self):
         if not self.enabled or not self.running:
             return
@@ -388,11 +398,11 @@ class MAVLinkSender(threading.Thread):
     HUD, so a silent sender cannot look like a live vehicle.
     """
 
-    def __init__(self, connection_str: str, state: ControllerState, no_arm: bool = False):
+    def __init__(self, connection_str: str, state: ControllerState, bench: bool = False):
         super().__init__(daemon=True)
         self.conn_str        = connection_str
         self.state           = state
-        self.no_arm          = no_arm
+        self.bench           = bench
         self.mav             = None
         self.link_state      = LINK_DOWN
         self._stop_event     = threading.Event()
@@ -467,11 +477,11 @@ class MAVLinkSender(threading.Thread):
             last_in = self.state.last_input_ts
 
         # Disarmed, estop, or no stick input for RC_TIMEOUT → neutral.
-        # --bench (no_arm) disables the input watchdog: the operator accepted
-        # that risk on a bench, and robocontrol's watchdog still protects it.
+        # --bench disables the input watchdog: the operator accepted that risk
+        # on a bench, and robocontrol's watchdog still protects the hardware.
         if estop or not armed:
             return MAV_CENTRE, MAV_CENTRE
-        if not self.no_arm and now - last_in > RC_TIMEOUT:
+        if not self.bench and now - last_in > RC_TIMEOUT:
             return MAV_CENTRE, MAV_CENTRE
         return steer, thr
 
@@ -590,7 +600,7 @@ def render_hud(
     state: ControllerState,
     js_name: str,
     conn_str: str,
-    no_arm: bool = False,
+    bench: bool = False,
     video_mgr: VideoManager | None = None,
     link_state: str = LINK_DOWN,
 ):
@@ -611,8 +621,8 @@ def render_hud(
 
     if estop:
         status = clr(" ● ESTOP ", RED, BOLD)
-    elif no_arm:
-        status = clr(" ● ARMED (--no-arm) ", GREEN, BOLD)
+    elif bench:
+        status = clr(" ● ARMED (--bench) ", GREEN, BOLD)
     elif armed:
         status = clr(" ● ARMED ", GREEN, BOLD)
     else:
@@ -665,17 +675,67 @@ def parse_args(argv=None):
     parser.add_argument("--host",      default=DEFAULT_HOST, help="Vehicle IP or hostname")
     parser.add_argument("--port",      default=DEFAULT_PORT, type=int, help="UDP port")
     parser.add_argument("--calibrate", action="store_true",  help="Run axis/button calibration tool")
-    parser.add_argument("--no-arm",    action="store_true",  help="Skip arm requirement (bench testing only — sticks live immediately)")
+    parser.add_argument("--bench",     action="store_true",
+                        help="Bench only: arm at startup, arm gate and 0.5 s input watchdog off")
     parser.add_argument("--no-video",  action="store_true",  help="Disable the FPV video window (terminal HUD only)")
     parser.add_argument("--record",    nargs="?", const="recordings", default=None,
                         metavar="DIR", help="Record the FPV stream to DIR (default ./recordings)")
     return parser.parse_args(argv)
 
 
+def tick(events, js, state: ControllerState, video_mgr: VideoManager,
+         hud_ctx: dict) -> bool:
+    """One main-loop iteration; return False when the window was closed.
+
+    ``hud_ctx`` is what the HUD needs beyond the live state: ``js_name``,
+    ``conn_str``, the ``bench`` flag and the ``sender`` whose ``link_state`` is
+    reported. Splitting the loop body out means button dispatch, axis handling
+    and the HUD refresh are unit tests with synthetic events and a stub pad.
+    """
+    for event in events:
+        if event.type == pygame.QUIT:
+            return False
+        if event.type == pygame.JOYBUTTONDOWN:
+            if apply_button(state, event.button) == "estop":
+                print(clr("\n  ⚠  EMERGENCY STOP", RED, BOLD))
+
+    steer_mav, thr_mav, stick_active = read_controls(js)
+    with state.lock:
+        state.steering_mav = steer_mav
+        state.throttle_mav = thr_mav
+        if stick_active:
+            state.last_input_ts = time.monotonic()
+
+    render_hud(
+        state,
+        hud_ctx.get("js_name", "?"),
+        hud_ctx.get("conn_str", "?"),
+        bench=hud_ctx.get("bench", False),
+        video_mgr=video_mgr,
+        link_state=getattr(hud_ctx.get("sender"), "link_state", LINK_DOWN),
+    )
+    return True
+
+
+def shutdown(state: ControllerState, sender: MAVLinkSender,
+             video_mgr: VideoManager, reason: str = "shutdown"):
+    """The one exit path: neutral, stop sender, stop video, quit pygame, exit 0.
+
+    SIGINT, SIGTERM, the window close button and a dead video stream all land
+    here, so the vehicle is always left with a neutral override on the wire and
+    the sender is joined before the final neutral is sent.
+    """
+    print(clr(f"\n\n  Shutting down ({reason}) — sending neutral...", YELLOW))
+    state.safe_neutral()
+    sender.stop()
+    video_mgr.stop()
+    if PYGAME_AVAILABLE:
+        pygame.quit()
+    sys.exit(0)
+
+
 def main():
     args = parse_args()
-
-    no_arm = args.no_arm
 
     if args.calibrate:
         run_calibration()
@@ -712,21 +772,26 @@ def main():
     conn_str = f"udpout:{args.host}:{args.port}"
 
     # ── State & sender ───────────────────────────────────────────────────────
-    state   = ControllerState()
-    if no_arm:
-        state.armed = True   # --no-arm: sticks live immediately, no button needed
-    sender  = MAVLinkSender(conn_str, state, no_arm=no_arm)
+    # --bench has exactly three effects, and this block is all of them: the
+    # sticks are live from the first tick (no arm button to press), the HUD
+    # says ARMED (--bench), and the sender turns off the 0.5 s input watchdog.
+    # Bench only; robocontrol's own watchdog still protects the hardware.
+    state = ControllerState()
+    if args.bench:
+        state.armed = True
+    sender = MAVLinkSender(conn_str, state, bench=args.bench)
+    hud_ctx = {
+        "js_name":  js_name,
+        "conn_str": conn_str,
+        "bench":    args.bench,
+        "sender":   sender,
+    }
 
-    def shutdown(sig=None, frame=None):
-        print(clr("\n\n  Shutting down — sending neutral...", YELLOW))
-        state.safe_neutral()
-        sender.stop()
-        video_mgr.stop()
-        pygame.quit()
-        sys.exit(0)
+    def on_signal(signum, frame):
+        shutdown(state, sender, video_mgr, signal.Signals(signum).name)
 
-    signal.signal(signal.SIGINT,  shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT,  on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
 
     video_mgr.start()
     sender.start()
@@ -737,29 +802,10 @@ def main():
     clock = pygame.time.Clock()
 
     while True:
-        # ── Process pygame events ────────────────────────────────────────────
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                shutdown()
-
-            elif event.type == pygame.JOYBUTTONDOWN:
-                action = apply_button(state, event.button)
-                if action == "estop":
-                    print(clr("\n  ⚠  EMERGENCY STOP", RED, BOLD))
-
-        # ── Read axes ────────────────────────────────────────────────────────
-        steer_mav, thr_mav, stick_active = read_controls(js)
-
-        with state.lock:
-            state.steering_mav = steer_mav
-            state.throttle_mav = thr_mav
-            if stick_active:
-                state.last_input_ts = time.monotonic()
-
-        # ── Refresh HUD ──────────────────────────────────────────────────────
-        render_hud(state, js_name, conn_str, no_arm=no_arm,
-                   video_mgr=video_mgr, link_state=sender.link_state)
-
+        if not tick(pygame.event.get(), js, state, video_mgr, hud_ctx):
+            shutdown(state, sender, video_mgr, "window closed")
+        if video_mgr.finished():
+            shutdown(state, sender, video_mgr, "video stream ended")
         clock.tick(60)  # 60 fps UI refresh
 
 # ─── Entry point ──────────────────────────────────────────────────────────────
