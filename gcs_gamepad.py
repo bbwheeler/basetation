@@ -9,6 +9,7 @@ import argparse
 import threading
 import signal
 import os
+from collections import namedtuple
 from datetime import datetime
 try:
     import pygame
@@ -121,70 +122,140 @@ def mav_bar(pwm: int, width: int = 20) -> str:
 
 # ─── GStreamer video manager ──────────────────────────────────────────────────
 
+Codec = namedtuple("Codec", "caps depay parse decoder")
+
+FPV_PORT = 5600
+FPV_CODEC = Codec(
+    caps="application/x-rtp, media=video, encoding-name=H264, payload=96",
+    depay="rtph264depay",
+    parse="h264parse",
+    decoder="avdec_h264",
+)
+
+
+def build_pipeline(port, codec, kind="video", *, record_path=None,
+                   panel_size=(1920, 1200), hud=False, fullscreen=False) -> str:
+    """Return a ``gst_parse_launch`` description for one RTP stream.
+
+    Pure string work: no GStreamer call and no filesystem access, so the
+    pipeline structure is testable without a display. ``record_path`` adds a
+    Matroska recording branch; without it there is no ``tee`` at all.
+    """
+    if kind not in ("video", "audio"):
+        raise ValueError(f"unknown stream kind: {kind!r}")
+
+    source = (
+        f"udpsrc port={port} caps='{codec.caps}' "
+        f"! rtpjitterbuffer latency=50 ! {codec.depay} ! {codec.parse}"
+    )
+
+    if kind == "audio":
+        chain = [codec.decoder, "audioconvert", "audioresample", "autoaudiosink"]
+    else:
+        width, height = panel_size
+        chain = [
+            codec.decoder,
+            "videoconvert",
+            "videoscale add-borders=true",
+            f"video/x-raw,width={width},height={height}",
+        ]
+        if hud:
+            chain.append(
+                'textoverlay name=hud markup=true font-desc="Sans 30" '
+                "shaded-background=true halignment=left valignment=bottom "
+                "xpad=24 ypad=16"
+            )
+        if fullscreen:
+            chain.append("xvimagesink name=vsink fullscreen=true sync=false")
+        else:
+            chain.append("autovideosink sync=false")
+
+    display = " ! ".join(chain)
+    if record_path is None:
+        return f"{source} ! {display}"
+
+    return (
+        f"{source} ! tee name=t "
+        f"t. ! queue leaky=downstream ! {display} "
+        f"t. ! queue ! matroskamux ! filesink location={record_path}"
+    )
+
+
 class VideoManager:
-    RECORDING_DIR = "/home/brian/workspace/basetation/recordings"
+    def __init__(self, enabled: bool = True, *, port: int = FPV_PORT,
+                 codec: Codec = FPV_CODEC, kind: str = "video",
+                 record_path: str | None = None, fullscreen: bool = False,
+                 hud: bool = False, panel_size=(1920, 1200)):
+        """Store configuration only: no GStreamer, no thread, no file I/O."""
+        self.requested   = enabled
+        self.port        = port
+        self.codec       = codec
+        self.kind        = kind
+        self.record_path = record_path
+        self.fullscreen  = fullscreen
+        self.hud         = hud
+        self.panel_size  = panel_size
 
-    def __init__(self, enabled: bool = True):
-        self.enabled   = False
-        self.running   = False
-        self.pipeline  = None
-        self.thread    = None
-        self._stop_event     = threading.Event()
+        self.enabled         = False
+        self.running         = False
+        self.pipeline        = None
+        self.thread          = None
         self.output_file_str = ""
+        self._stop_event     = threading.Event()
 
-        if not GSTREAMER_AVAILABLE or not enabled:
+    def start(self) -> bool:
+        if not self.requested:
+            return False
+        if not GSTREAMER_AVAILABLE:
             print(clr("  [Video] GStreamer unavailable (pip install pygobject).", GREY))
-            return
+            return False
 
-        # ── Init GStreamer ────────────────────────────────────────────────
         Gst.init(None)
 
-        udp_port   = 5600
-        caps_str   = "application/x-rtp, media=video, encoding-name=H264, payload=96"
-        os.makedirs(self.RECORDING_DIR, exist_ok=True)
-        ts      = datetime.now().strftime('%Y%m%d_%H%M%S')
-        fname    = f'{ts}.mkv'
-        self.output_file_str = os.path.join(self.RECORDING_DIR, fname)
+        record_file = None
+        if self.record_path:
+            os.makedirs(self.record_path, exist_ok=True)
+            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            record_file = os.path.join(self.record_path, f"{ts}.mkv")
+            self.output_file_str = record_file
 
-        # Build pipeline from: gst_launch-1.0 udpsrc ...  ! tee name=t
-        #   t. ! queue leaky=1 ! avdec_h264 ! autovideosink sync=false
-        #   t. ! queue ! matroskamux ! filesink location=fname
-        pipeline_str = (
-            f"udpsrc port={udp_port} caps='{caps_str}' "
-            "! rtph264depay ! h264parse ! tee name=t "
-            "t. ! queue leaky=1 ! avdec_h264 ! autovideosink sync=false "
-            f"t. ! queue ! matroskamux ! filesink location={self.output_file_str}"
+        pipeline_str = build_pipeline(
+            self.port, self.codec, self.kind,
+            record_path=record_file, panel_size=self.panel_size,
+            hud=self.hud, fullscreen=self.fullscreen,
         )
 
         try:
             self.pipeline = Gst.parse_launch(pipeline_str)
         except Exception as e:
             print(clr(f"\n  Video pipeline parse error: {e}", RED))
-            return
-
+            return False
         if not self.pipeline:
-            return
+            return False
 
-        self.enabled   = True
-        self.running   = True
-        print(clr(f"  FPV video display + recording to {self.output_file_str}", GREEN))
+        self.enabled = True
+        self.running = True
+        if record_file:
+            print(clr(f"  FPV video display + recording to {record_file}", GREEN))
+        else:
+            print(clr(f"  FPV video display on UDP {self.port}", GREEN))
 
-        # ── GStreamer worker thread ────────────────────────────────────────
-        def _run():
-            self.pipeline.set_state(Gst.State.PLAYING)
-            bus = self.pipeline.get_bus()
-            while not self._stop_event.is_set():
-                msg = bus.timed_pop_filtered(
-                    50 * Gst.MSECOND,
-                    Gst.MessageType.ERROR | Gst.MessageType.EOS,
-                )
-                if not self.handle_bus_message(msg):
-                    break
-            self.pipeline.set_state(Gst.State.NULL)
-            print("[VideoThread] Video loop stopped.")
-
-        self.thread = threading.Thread(target=_run, daemon=True)
+        self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+        return True
+
+    def _run(self):
+        self.pipeline.set_state(Gst.State.PLAYING)
+        bus = self.pipeline.get_bus()
+        while not self._stop_event.is_set():
+            msg = bus.timed_pop_filtered(
+                50 * Gst.MSECOND,
+                Gst.MessageType.ERROR | Gst.MessageType.EOS,
+            )
+            if not self.handle_bus_message(msg):
+                break
+        self.pipeline.set_state(Gst.State.NULL)
+        print("[VideoThread] Video loop stopped.")
 
     def handle_bus_message(self, msg) -> bool:
         """Handle one bus message; return False when the stream is finished."""
@@ -437,13 +508,20 @@ def render_hud(
 
 # ─── Main loop ────────────────────────────────────────────────────────────────
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="GCS Gamepad Controller")
     parser.add_argument("--host",      default=DEFAULT_HOST, help="Vehicle IP or hostname")
     parser.add_argument("--port",      default=DEFAULT_PORT, type=int, help="UDP port")
     parser.add_argument("--calibrate", action="store_true",  help="Run axis/button calibration tool")
     parser.add_argument("--no-arm",    action="store_true",  help="Skip arm requirement (bench testing only — sticks live immediately)")
-    args = parser.parse_args()
+    parser.add_argument("--no-video",  action="store_true",  help="Disable the FPV video window (terminal HUD only)")
+    parser.add_argument("--record",    nargs="?", const="recordings", default=None,
+                        metavar="DIR", help="Record the FPV stream to DIR (default ./recordings)")
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
 
     no_arm = args.no_arm
 
@@ -456,8 +534,13 @@ def main():
                   "controller (pip install pygame pymavlink).\n", RED))
         sys.exit(1)
 
+    record_path = args.record
+    if args.no_video and record_path:
+        print(clr("  --record ignored: --no-video disables the FPV stream.", YELLOW))
+        record_path = None
+
     # ── Init pygame & video management ─────────────────────────────────────
-    gst      = VideoManager()
+    video_mgr = VideoManager(not args.no_video, record_path=record_path)
     pygame.init()
     pygame.joystick.init()
 
@@ -483,13 +566,14 @@ def main():
         print(clr("\n\n  Shutting down — sending neutral...", YELLOW))
         state.safe_neutral()
         sender.stop()
-        gst.stop()
+        video_mgr.stop()
         pygame.quit()
         sys.exit(0)
 
     signal.signal(signal.SIGINT,  shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
+    video_mgr.start()
     sender.start()
 
     # Print blank lines that the HUD will overwrite
