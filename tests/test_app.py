@@ -151,6 +151,223 @@ class TestBuildPipeline(unittest.TestCase):
             self.assertIn(element, s)
 
 
+class TestStreamTables(unittest.TestCase):
+    """Section 5: one codec table and one default stream table drive building."""
+
+    def test_codec_table_covers_the_three_wfb_ng_codecs(self):
+        self.assertEqual(set(mod.CODECS), {"h264", "h265", "opus"})
+
+        h264 = mod.CODECS["h264"]
+        self.assertIn("encoding-name=H264", h264.caps)
+        self.assertIn("payload=96", h264.caps)
+        self.assertEqual(
+            (h264.depay, h264.parse, h264.decoder),
+            ("rtph264depay", "h264parse", "avdec_h264"),
+        )
+
+        h265 = mod.CODECS["h265"]
+        self.assertIn("encoding-name=H265", h265.caps)
+        self.assertIn("payload=98", h265.caps)
+        self.assertEqual(
+            (h265.depay, h265.parse, h265.decoder),
+            ("rtph265depay", "h265parse", "avdec_h265"),
+        )
+
+        opus = mod.CODECS["opus"]
+        self.assertIn("media=audio", opus.caps)
+        self.assertIn("payload=97", opus.caps)
+        self.assertEqual(
+            (opus.depay, opus.parse, opus.decoder),
+            ("rtpopusdepay", "opusparse", "opusdec"),
+        )
+
+    def test_default_streams_is_the_one_fpv_video(self):
+        self.assertEqual(list(mod.STREAMS), ["fpv"])
+        fpv = mod.STREAMS["fpv"]
+        self.assertEqual(fpv.name, "fpv")
+        self.assertEqual(fpv.port, mod.FPV_PORT)
+        self.assertEqual((fpv.codec, fpv.kind), ("h264", "video"))
+        self.assertTrue(fpv.display)
+        self.assertEqual(mod.FPV_CODEC, mod.CODECS["h264"])
+
+
+class TestParseStreamSpec(unittest.TestCase):
+    """--stream NAME:PORT:CODEC:KIND[:display] is validated before any wiring."""
+
+    def test_video_stream_with_display(self):
+        spec = mod.parse_stream_spec("rear:5602:h264:video:display")
+        self.assertEqual(spec, mod.StreamSpec("rear", 5602, "h264", "video", True))
+
+    def test_video_stream_without_display_is_constructed_but_not_shown(self):
+        spec = mod.parse_stream_spec("rear:5602:h264:video")
+        self.assertFalse(spec.display)
+
+    def test_audio_stream_always_plays(self):
+        spec = mod.parse_stream_spec("audio:5601:opus:audio")
+        self.assertEqual(
+            (spec.name, spec.port, spec.codec, spec.kind),
+            ("audio", 5601, "opus", "audio"),
+        )
+        self.assertTrue(spec.display)
+
+    def test_rejects_malformed_specs(self):
+        for text in (
+            "bogus",
+            "rear:5602:h264",
+            "rear:5602:h264:video:display:extra",
+            ":5602:h264:video",
+            "rear:notaport:h264:video",
+            "rear:0:h264:video",
+            "rear:65536:h264:video",
+            "rear:5602:vp9:video",
+            "rear:5602:h264:telepathy",
+            "rear:5602:h264:video:preview",
+            "audio:5601:opus:audio:display",
+            "rear:5602:opus:video",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    mod.parse_stream_spec(text)
+
+
+class TestStreamFlags(unittest.TestCase):
+    """The repeatable --stream flag parses into StreamSpec objects."""
+
+    def test_no_stream_flag_is_none(self):
+        self.assertIsNone(mod.parse_args([]).stream)
+
+    def test_repeated_flags_are_all_parsed_in_order(self):
+        args = mod.parse_args([
+            "--stream", "audio:5601:opus:audio",
+            "--stream", "rear:5602:h264:video:display",
+        ])
+        self.assertEqual([s.name for s in args.stream], ["audio", "rear"])
+        self.assertEqual(args.stream[1].port, 5602)
+
+    def test_malformed_stream_is_rejected_by_the_parser(self):
+        err = Stdout()
+        with patch.object(mod.sys, "stderr", err), \
+             self.assertRaises(SystemExit):
+            mod.parse_args(["--stream", "bogus"])
+        self.assertIn("--stream", err.text())
+
+
+class TestResolveStreams(unittest.TestCase):
+    """Stream flags add to the default table; a known name replaces in place."""
+
+    def test_default_is_the_fpv_table_entry(self):
+        streams = mod.resolve_streams(mod.parse_args([]))
+        self.assertEqual(list(streams), ["fpv"])
+        self.assertEqual(streams["fpv"], mod.STREAMS["fpv"])
+
+    def test_flags_add_entries_after_the_default(self):
+        streams = mod.resolve_streams(mod.parse_args([
+            "--stream", "audio:5601:opus:audio",
+            "--stream", "rear:5602:h265:video:display",
+        ]))
+        self.assertEqual(list(streams), ["fpv", "audio", "rear"])
+        self.assertEqual(streams["rear"].codec, "h265")
+
+    def test_same_name_replaces_the_entry_in_place(self):
+        streams = mod.resolve_streams(mod.parse_args([
+            "--stream", "fpv:5610:h265:video:display",
+        ]))
+        self.assertEqual(list(streams), ["fpv"])
+        self.assertEqual(streams["fpv"].port, 5610)
+        self.assertEqual(streams["fpv"].codec, "h265")
+
+
+class TestBuildStreamPipeline(unittest.TestCase):
+    """build_stream_pipeline() resolves the codec table and forwards options."""
+
+    def test_fpv_default_matches_the_plain_builder(self):
+        self.assertEqual(
+            mod.build_stream_pipeline(mod.STREAMS["fpv"], hud=True),
+            mod.build_pipeline(mod.FPV_PORT, mod.FPV_CODEC, hud=True),
+        )
+
+    def test_h265_stream_uses_the_h265_elements(self):
+        spec = mod.parse_stream_spec("rear:5602:h265:video:display")
+        s = mod.build_stream_pipeline(spec)
+        self.assertIn("udpsrc port=5602", s)
+        self.assertIn("encoding-name=H265", s)
+        self.assertIn("payload=98", s)
+        self.assertIn("rtph265depay ! h265parse", s)
+        self.assertIn("avdec_h265", s)
+        self.assertIn("autovideosink sync=false", s)
+
+    def test_opus_stream_builds_the_audio_chain(self):
+        spec = mod.parse_stream_spec("audio:5601:opus:audio")
+        s = mod.build_stream_pipeline(spec)
+        self.assertIn("rtpopusdepay ! opusparse ! opusdec", s)
+        self.assertIn("audioconvert ! audioresample ! autoaudiosink", s)
+        self.assertNotIn("textoverlay", s)
+        self.assertNotIn("videosink", s)
+
+    def test_video_without_display_drops_packets_without_decoding(self):
+        spec = mod.parse_stream_spec("rear:5602:h264:video")
+        s = mod.build_stream_pipeline(spec, hud=True)
+        self.assertIn("rtph264depay ! h264parse", s)
+        self.assertIn("fakesink", s)
+        for element in ("avdec_h264", "textoverlay", "videosink", "tee"):
+            self.assertNotIn(element, s)
+
+    def test_record_path_reaches_the_fpv_pipeline(self):
+        s = mod.build_stream_pipeline(
+            mod.STREAMS["fpv"], record_path="/tmp/rec.mkv"
+        )
+        self.assertIn("filesink location=/tmp/rec.mkv", s)
+
+    def test_unknown_codec_is_rejected(self):
+        with self.assertRaises(ValueError):
+            mod.build_stream_pipeline(mod.StreamSpec("x", 5600, "vp9", "video", False))
+
+
+class TestBuildStreamManagers(unittest.TestCase):
+    """One VideoManager per stream: --record/--fullscreen are FPV only."""
+
+    def _managers(self, *argv, **opts):
+        streams = mod.resolve_streams(mod.parse_args(list(argv)))
+        return mod.build_stream_managers(streams, **opts)
+
+    def test_default_is_one_fpv_manager_with_hud(self):
+        managers = self._managers()
+        self.assertEqual(list(managers), ["fpv"])
+        fpv = managers["fpv"]
+        self.assertTrue(fpv.requested)
+        self.assertTrue(fpv.hud)
+        self.assertIsNone(fpv.record_path)
+        self.assertFalse(fpv.fullscreen)
+        self.assertEqual(fpv.spec, mod.STREAMS["fpv"])
+
+    def test_record_and_fullscreen_are_fpv_only(self):
+        managers = self._managers(
+            "--stream", "rear:5602:h264:video:display",
+            record_path="/tmp/rec", fullscreen=True,
+        )
+        self.assertEqual(managers["fpv"].record_path, "/tmp/rec")
+        self.assertTrue(managers["fpv"].fullscreen)
+        self.assertIsNone(managers["rear"].record_path)
+        self.assertFalse(managers["rear"].fullscreen)
+        self.assertTrue(managers["rear"].hud)
+
+    def test_no_video_disables_video_streams_but_not_audio(self):
+        managers = self._managers(
+            "--stream", "audio:5601:opus:audio",
+            video_enabled=False, record_path=None, fullscreen=False,
+        )
+        self.assertFalse(managers["fpv"].requested)
+        self.assertFalse(managers["fpv"].hud)
+        self.assertTrue(managers["audio"].requested)
+        self.assertFalse(managers["audio"].hud)
+
+    def test_undisplayed_video_stream_has_no_hud(self):
+        managers = self._managers("--stream", "rear:5602:h264:video")
+        self.assertTrue(managers["rear"].requested)
+        self.assertFalse(managers["rear"].hud)
+        self.assertFalse(managers["rear"].spec.display)
+
+
 class TestVideoBusMessage(unittest.TestCase):
     """handle_bus_message() is the synchronous seam for bus errors and EOS."""
 
@@ -213,9 +430,10 @@ class TestVideoManagerLifecycle(unittest.TestCase):
 
     def test_init_only_stores_config(self):
         out = Stdout()
+        spec = mod.StreamSpec("rear", 5601, "h265", "video", True)
         with patch.object(mod.sys, "stdout", out):
             mgr = mod.VideoManager(
-                record_path="/tmp/rec", fullscreen=True, hud=True, port=5601
+                spec, record_path="/tmp/rec", fullscreen=True, hud=True
             )
         self.assertEqual(out.text(), "")  # no side effects
         self.assertFalse(mgr.enabled)
@@ -224,6 +442,7 @@ class TestVideoManagerLifecycle(unittest.TestCase):
         self.assertIsNone(mgr.thread)
         self.assertEqual(mgr.record_path, "/tmp/rec")
         self.assertEqual(mgr.port, 5601)
+        self.assertEqual(mgr.spec, spec)
         self.assertTrue(mgr.fullscreen)
         self.assertTrue(mgr.hud)
         self.assertEqual(mgr.panel_size, mod.PANEL_SIZE)
@@ -489,6 +708,19 @@ class TestTick(unittest.TestCase):
         _, _state, out = self._tick(state=state, video_mgr=video_mgr)
         self.assertIn("ARMED", out.text())
 
+    def test_every_display_manager_receives_the_hud_markup(self):
+        state = mod.ControllerState()
+        state.armed = True
+        first = MagicMock(enabled=True, running=False)
+        second = MagicMock(enabled=True, running=False)
+        first.set_hud.return_value = True
+        second.set_hud.return_value = True
+        _, _state, out = self._tick(state=state, video_mgr=[first, second])
+
+        self.assertTrue(first.set_hud.called)
+        self.assertTrue(second.set_hud.called)
+        self.assertEqual(out.text(), "")
+
     def test_hud_refreshes_at_ten_hertz(self):
         state = mod.ControllerState()
         js = FakeJoystick(self.NEUTRAL_AXES)
@@ -561,6 +793,18 @@ class TestShutdown(unittest.TestCase):
         _order, output, _exit = self._run("window closed")
         self.assertIn("window closed", output)
 
+    def test_stops_every_stream_manager(self):
+        state = MagicMock()
+        sender = MagicMock()
+        first, second = MagicMock(), MagicMock()
+        with patch.object(mod.pygame, "quit"), \
+             patch.object(mod.sys, "stdout", Stdout()), \
+             patch.object(mod.sys, "exit", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                mod.shutdown(state, sender, [first, second])
+        first.stop.assert_called_once_with()
+        second.stop.assert_called_once_with()
+
 
 class TestParseArgs(unittest.TestCase):
     """CLI parsing is separated from main() so flags can be tested headlessly."""
@@ -603,7 +847,7 @@ class TestParseArgs(unittest.TestCase):
             mod.parse_args(["--help"])
         help_text = out.text()
         for flag in ("--host", "--port", "--no-video", "--fullscreen",
-                     "--record", "--bench", "--calibrate"):
+                     "--record", "--bench", "--calibrate", "--stream"):
             self.assertIn(flag, help_text)
         self.assertNotIn("--no-arm", help_text)
 
@@ -699,6 +943,31 @@ class TestMainVideoWiring(unittest.TestCase):
         kwargs = self._video_kwargs("--no-video", "--fullscreen")
         self.assertFalse(kwargs["fullscreen"])
         self.assertFalse(kwargs["hud"])
+
+    def test_one_manager_is_built_and_started_per_stream(self):
+        fake_pygame = MagicMock()
+        fake_pygame.joystick.get_count.return_value = 1
+        fake_pygame.joystick.Joystick.return_value = _CalibrationPad([0.0], [])
+        fake_video = MagicMock()
+        fake_video.port = mod.FPV_PORT
+        args = mod.parse_args(["--stream", "audio:5601:opus:audio"])
+        with patch.object(mod, "parse_args", return_value=args), \
+             patch.object(mod, "PYGAME_AVAILABLE", True), \
+             patch.object(mod, "PYMAVLINK_AVAILABLE", True), \
+             patch.object(mod, "pygame", fake_pygame), \
+             patch.object(mod.signal, "signal"), \
+             patch.object(mod, "VideoManager",
+                          return_value=fake_video) as video_cls, \
+             patch.object(mod, "MAVLinkSender"), \
+             patch.object(mod, "tick", return_value=False), \
+             patch.object(mod, "shutdown", side_effect=SystemExit), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            with self.assertRaises(SystemExit):
+                mod.main()
+
+        specs = [call_args.args[0] for call_args in video_cls.call_args_list]
+        self.assertEqual([spec.name for spec in specs], ["fpv", "audio"])
+        self.assertEqual(fake_video.start.call_count, 2)
 
 
 class TestCalibrateShortCircuit(unittest.TestCase):

@@ -181,24 +181,54 @@ def trigger_range_warnings(js) -> list[str]:
 
 # ─── GStreamer video manager ──────────────────────────────────────────────────
 
+# Section 5: every input is a stream, and one codec table describes how to
+# depacketise it. Adding a codec is one entry here; adding a stream is one
+# STREAMS entry or one --stream flag.
 Codec = namedtuple("Codec", "caps depay parse decoder")
+StreamSpec = namedtuple("StreamSpec", "name port codec kind display")
+
+CODECS = {
+    "h264": Codec(
+        caps="application/x-rtp, media=video, encoding-name=H264, payload=96",
+        depay="rtph264depay",
+        parse="h264parse",
+        decoder="avdec_h264",
+    ),
+    "h265": Codec(
+        caps="application/x-rtp, media=video, encoding-name=H265, payload=98",
+        depay="rtph265depay",
+        parse="h265parse",
+        decoder="avdec_h265",
+    ),
+    "opus": Codec(
+        caps="application/x-rtp, media=audio, encoding-name=OPUS, payload=97",
+        depay="rtpopusdepay",
+        parse="opusparse",
+        decoder="opusdec",
+    ),
+}
 
 FPV_PORT = 5600
-FPV_CODEC = Codec(
-    caps="application/x-rtp, media=video, encoding-name=H264, payload=96",
-    depay="rtph264depay",
-    parse="h264parse",
-    decoder="avdec_h264",
-)
+FPV_CODEC = CODECS["h264"]
+
+# A bare run behaves as it always has: one FPV video stream, displayed.
+STREAMS = {
+    "fpv": StreamSpec("fpv", FPV_PORT, "h264", "video", display=True),
+}
+
+STREAM_USAGE = "NAME:PORT:CODEC:KIND[:display]"
 
 
 def build_pipeline(port, codec, kind="video", *, record_path=None,
-                   panel_size=PANEL_SIZE, hud=False, fullscreen=False) -> str:
+                   panel_size=PANEL_SIZE, hud=False, fullscreen=False,
+                   display=True) -> str:
     """Return a ``gst_parse_launch`` description for one RTP stream.
 
     Pure string work: no GStreamer call and no filesystem access, so the
     pipeline structure is testable without a display. ``record_path`` adds a
-    Matroska recording branch; without it there is no ``tee`` at all.
+    Matroska recording branch; without it there is no ``tee`` at all. A video
+    stream with ``display=False`` is still constructed, but only drops packets:
+    the port stays visibly in use without paying for a decoder.
     """
     if kind not in ("video", "audio"):
         raise ValueError(f"unknown stream kind: {kind!r}")
@@ -210,6 +240,8 @@ def build_pipeline(port, codec, kind="video", *, record_path=None,
 
     if kind == "audio":
         chain = [codec.decoder, "audioconvert", "audioresample", "autoaudiosink"]
+    elif not display:
+        return f"{source} ! fakesink sync=false"
     else:
         width, height = panel_size
         chain = [
@@ -229,27 +261,92 @@ def build_pipeline(port, codec, kind="video", *, record_path=None,
         else:
             chain.append("autovideosink sync=false")
 
-    display = " ! ".join(chain)
+    display_chain = " ! ".join(chain)
     if record_path is None:
-        return f"{source} ! {display}"
+        return f"{source} ! {display_chain}"
 
     return (
         f"{source} ! tee name=t "
-        f"t. ! queue leaky=downstream ! {display} "
+        f"t. ! queue leaky=downstream ! {display_chain} "
         f"t. ! queue ! matroskamux ! filesink location={record_path}"
     )
 
 
+def build_stream_pipeline(spec, **opts) -> str:
+    """Resolve ``spec.codec`` in CODECS and forward to build_pipeline()."""
+    try:
+        codec = CODECS[spec.codec]
+    except KeyError:
+        raise ValueError(f"unknown codec: {spec.codec!r}") from None
+    return build_pipeline(spec.port, codec, spec.kind, display=spec.display, **opts)
+
+
+def parse_stream_spec(text: str) -> StreamSpec:
+    """Parse ``NAME:PORT:CODEC:KIND[:display]`` into a StreamSpec.
+
+    Raises ValueError with a one-line reason; argparse turns that into a usage
+    error. ``:display`` is video-only and enables decode plus the videosink.
+    Audio streams always decode and play, so they never take the flag.
+    """
+    parts = text.split(":")
+    if len(parts) not in (4, 5):
+        raise ValueError(f"stream {text!r}: expected {STREAM_USAGE}")
+
+    name, port_text, codec_name, kind = parts[:4]
+    if not name:
+        raise ValueError(f"stream {text!r}: name must not be empty")
+
+    try:
+        port = int(port_text)
+    except ValueError:
+        raise ValueError(
+            f"stream {text!r}: port {port_text!r} is not an integer"
+        ) from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"stream {text!r}: port {port} out of range 1..65535")
+
+    codec = CODECS.get(codec_name)
+    if codec is None:
+        known = ", ".join(CODECS)
+        raise ValueError(
+            f"stream {text!r}: unknown codec {codec_name!r} (known: {known})"
+        )
+
+    if kind not in ("video", "audio"):
+        raise ValueError(f"stream {text!r}: kind must be video or audio, not {kind!r}")
+    if f"media={kind}" not in codec.caps:
+        raise ValueError(f"stream {text!r}: codec {codec_name!r} is not a {kind} codec")
+
+    display = kind == "audio"
+    if len(parts) == 5:
+        if parts[4] != "display":
+            raise ValueError(
+                f"stream {text!r}: expected ':display', got {parts[4]!r}"
+            )
+        if kind != "video":
+            raise ValueError(
+                f"stream {text!r}: audio streams always play; ':display' is video only"
+            )
+        display = True
+
+    return StreamSpec(name, port, codec_name, kind, display)
+
+
+def stream_spec_argument(text: str) -> StreamSpec:
+    """argparse ``type=`` adapter: a bad spec becomes a normal usage error."""
+    try:
+        return parse_stream_spec(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 class VideoManager:
-    def __init__(self, enabled: bool = True, *, port: int = FPV_PORT,
-                 codec: Codec = FPV_CODEC, kind: str = "video",
+    def __init__(self, spec: StreamSpec | None = None, *, enabled: bool = True,
                  record_path: str | None = None, fullscreen: bool = False,
                  hud: bool = False, panel_size=PANEL_SIZE):
         """Store configuration only: no GStreamer, no thread, no file I/O."""
+        self.spec        = spec if spec is not None else STREAMS["fpv"]
         self.requested   = enabled
-        self.port        = port
-        self.codec       = codec
-        self.kind        = kind
         self.record_path = record_path
         self.fullscreen  = fullscreen
         self.hud         = hud
@@ -261,6 +358,10 @@ class VideoManager:
         self.thread          = None
         self.output_file_str = ""
         self._stop_event     = threading.Event()
+
+    @property
+    def port(self) -> int:
+        return self.spec.port
 
     def start(self) -> bool:
         if not self.requested:
@@ -278,16 +379,18 @@ class VideoManager:
             record_file = os.path.join(self.record_path, f"{ts}.mkv")
             self.output_file_str = record_file
 
-        pipeline_str = build_pipeline(
-            self.port, self.codec, self.kind,
-            record_path=record_file, panel_size=self.panel_size,
-            hud=self.hud, fullscreen=self.fullscreen,
+        pipeline_str = build_stream_pipeline(
+            self.spec,
+            record_path=record_file,
+            panel_size=self.panel_size,
+            hud=self.hud,
+            fullscreen=self.fullscreen,
         )
 
         try:
             self.pipeline = Gst.parse_launch(pipeline_str)
         except Exception as e:
-            print(clr(f"\n  Video pipeline parse error: {e}", RED))
+            print(clr(f"\n  {self.spec.name} pipeline parse error: {e}", RED))
             return False
         if not self.pipeline:
             return False
@@ -295,9 +398,11 @@ class VideoManager:
         self.enabled = True
         self.running = True
         if record_file:
-            print(clr(f"  FPV video display + recording to {record_file}", GREEN))
+            print(clr(f"  {self.spec.name}: display + recording to {record_file}", GREEN))
         else:
-            print(clr(f"  FPV video display on UDP {self.port}", GREEN))
+            print(clr(
+                f"  {self.spec.name}: {self.spec.kind} on UDP {self.spec.port}", GREEN
+            ))
 
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -738,15 +843,34 @@ def render_pango(rows: list[tuple[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def refresh_hud(state: ControllerState, video_mgr: VideoManager, hud_ctx: dict):
-    """Draw once: the video overlay when it is live, else the terminal.
+def video_managers(video_mgr) -> tuple:
+    """Accept one manager or a sequence of them; always return a tuple."""
+    if video_mgr is None:
+        return ()
+    if isinstance(video_mgr, (list, tuple)):
+        return tuple(video_mgr)
+    return (video_mgr,)
 
-    Called from the main loop at ``HUD_INTERVAL`` (10 Hz). Both outputs come
-    from the same ``hud_rows()``, so the fallback cannot show stale content.
+
+def refresh_hud(state: ControllerState, video_mgr, hud_ctx: dict):
+    """Draw once: every live video overlay, else the terminal fallback.
+
+    Called from the main loop at ``HUD_INTERVAL`` (10 Hz). ``video_mgr`` is one
+    manager or a list of them; the recording label comes from whichever stream
+    is recording (only the FPV stream can). Both outputs come from the same
+    ``hud_rows()``, so the fallback cannot show stale content.
     """
+    managers = video_managers(video_mgr)
     link = getattr(hud_ctx.get("sender"), "link_state", LINK_DOWN)
-    rows = hud_rows(state, hud_ctx, link, recording_label(video_mgr))
-    if video_mgr.enabled and video_mgr.set_hud(render_pango(rows)):
+    rec = next(filter(None, map(recording_label, managers)), None)
+    rows = hud_rows(state, hud_ctx, link, rec)
+
+    markup = render_pango(rows)
+    shown = False
+    for mgr in managers:
+        if mgr.enabled and mgr.set_hud(markup):
+            shown = True
+    if shown:
         return
     sys.stdout.write(render_ansi(rows))
     sys.stdout.flush()
@@ -767,7 +891,49 @@ def parse_args(argv=None):
     parser.add_argument("--record",    nargs="?", const=DEFAULT_RECORD_DIR,
                         default=None, metavar="DIR",
                         help=f"Record the FPV stream to DIR (default ./{DEFAULT_RECORD_DIR})")
+    parser.add_argument("--stream",    action="append", type=stream_spec_argument,
+                        default=None, metavar=STREAM_USAGE,
+                        help="Add or replace a stream, e.g. "
+                             "audio:5601:opus:audio or "
+                             "rear:5602:h264:video:display (repeatable)")
     return parser.parse_args(argv)
+
+
+def resolve_streams(args) -> dict[str, StreamSpec]:
+    """The run's stream table: defaults plus ``--stream``, name-replacing.
+
+    Returns a copy so a run never mutates the module-level table, and keeps
+    insertion order so the FPV stream is still built first.
+    """
+    streams = dict(STREAMS)
+    for spec in getattr(args, "stream", None) or ():
+        streams[spec.name] = spec
+    return streams
+
+
+def build_stream_managers(streams, *, video_enabled: bool = True,
+                          record_path: str | None = None,
+                          fullscreen: bool = False,
+                          panel_size=PANEL_SIZE) -> dict[str, VideoManager]:
+    """One VideoManager per stream, each with its own pipeline and thread.
+
+    ``--no-video`` disables every video stream but leaves audio playing.
+    ``--record`` and ``--fullscreen`` apply to the FPV stream only, per
+    section 4. Every displayed video stream gets the HUD overlay.
+    """
+    managers = {}
+    for name, spec in streams.items():
+        is_video = spec.kind == "video"
+        is_fpv   = name == "fpv"
+        managers[name] = VideoManager(
+            spec,
+            enabled=video_enabled if is_video else True,
+            record_path=record_path if (is_fpv and is_video) else None,
+            fullscreen=fullscreen if (is_fpv and is_video) else False,
+            hud=is_video and spec.display and video_enabled,
+            panel_size=panel_size,
+        )
+    return managers
 
 
 def resolve_video_options(args):
@@ -784,16 +950,17 @@ def resolve_video_options(args):
     return True, args.record, args.fullscreen
 
 
-def tick(events, js, state: ControllerState, video_mgr: VideoManager,
+def tick(events, js, state: ControllerState, video_mgr,
          hud_ctx: dict) -> bool:
     """One main-loop iteration; return False when the window was closed.
 
     ``hud_ctx`` is what the HUD needs beyond the live state: ``js_name``,
     ``conn_str``, the ``bench`` flag, the ``video_port`` and the ``sender``
     whose ``link_state`` is reported. It also carries ``last_hud_ts``, so the
-    HUD refresh stays at ``HUD_INTERVAL`` inside the 60 Hz loop. Splitting the
-    loop body out means button dispatch, axis handling and the HUD refresh are
-    unit tests with synthetic events and a stub pad.
+    HUD refresh stays at ``HUD_INTERVAL`` inside the 60 Hz loop. ``video_mgr``
+    is one manager or the list of displayed streams. Splitting the loop body
+    out means button dispatch, axis handling and the HUD refresh are unit tests
+    with synthetic events and a stub pad.
     """
     for event in events:
         if event.type == pygame.QUIT:
@@ -817,17 +984,19 @@ def tick(events, js, state: ControllerState, video_mgr: VideoManager,
 
 
 def shutdown(state: ControllerState, sender: MAVLinkSender,
-             video_mgr: VideoManager, reason: str = "shutdown"):
+             video_mgr, reason: str = "shutdown"):
     """The one exit path: neutral, stop sender, stop video, quit pygame, exit 0.
 
     SIGINT, SIGTERM, the window close button and a dead video stream all land
     here, so the vehicle is always left with a neutral override on the wire and
-    the sender is joined before the final neutral is sent.
+    the sender is joined before the final neutral is sent. ``video_mgr`` is one
+    manager or every stream's manager.
     """
     print(clr(f"\n\n  Shutting down ({reason}) — sending neutral...", YELLOW))
     state.safe_neutral()
     sender.stop()
-    video_mgr.stop()
+    for mgr in video_managers(video_mgr):
+        mgr.stop()
     if PYGAME_AVAILABLE:
         pygame.quit()
     sys.exit(0)
@@ -846,10 +1015,18 @@ def main():
         sys.exit(1)
 
     video_enabled, record_path, fullscreen = resolve_video_options(args)
+    streams = resolve_streams(args)
+    managers = build_stream_managers(
+        streams,
+        video_enabled=video_enabled,
+        record_path=record_path,
+        fullscreen=fullscreen,
+    )
+    fpv_mgr = managers["fpv"]
+    all_mgrs = list(managers.values())
+    hud_mgrs = [mgr for mgr in all_mgrs if mgr.hud]
 
     # ── Init pygame & video management ─────────────────────────────────────
-    video_mgr = VideoManager(video_enabled, record_path=record_path,
-                             hud=video_enabled, fullscreen=fullscreen)
     pygame.init()
     pygame.joystick.init()
 
@@ -887,22 +1064,23 @@ def main():
     }
 
     def on_signal(signum, frame):
-        shutdown(state, sender, video_mgr, signal.Signals(signum).name)
+        shutdown(state, sender, all_mgrs, signal.Signals(signum).name)
 
     signal.signal(signal.SIGINT,  on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
-    video_mgr.start()
-    hud_ctx["video_port"] = video_mgr.port if video_mgr.enabled else None
+    for mgr in all_mgrs:
+        mgr.start()
+    hud_ctx["video_port"] = fpv_mgr.port if fpv_mgr.enabled else None
     sender.start()
 
     clock = pygame.time.Clock()
 
     while True:
-        if not tick(pygame.event.get(), js, state, video_mgr, hud_ctx):
-            shutdown(state, sender, video_mgr, "window closed")
-        if video_mgr.finished():
-            shutdown(state, sender, video_mgr, "video stream ended")
+        if not tick(pygame.event.get(), js, state, hud_mgrs, hud_ctx):
+            shutdown(state, sender, all_mgrs, "window closed")
+        if any(mgr.finished() for mgr in all_mgrs):
+            shutdown(state, sender, all_mgrs, "video stream ended")
         clock.tick(60)  # 60 fps UI refresh
 
 # ─── Entry point ──────────────────────────────────────────────────────────────
