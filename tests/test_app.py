@@ -64,6 +64,32 @@ class TestBuildPipeline(unittest.TestCase):
         self.assertIn("udpsrc port=5602", s)
         self.assertIn("video/x-raw,width=1280,height=720", s)
 
+    def test_defaults_come_from_the_panel_and_font_constants(self):
+        s = mod.build_pipeline(5600, mod.FPV_CODEC, hud=True)
+        self.assertEqual(mod.PANEL_SIZE, (1920, 1200))
+        self.assertEqual(mod.HUD_FONT, "Sans 30")
+        self.assertIn(
+            f"video/x-raw,width={mod.PANEL_SIZE[0]},height={mod.PANEL_SIZE[1]}", s
+        )
+        self.assertIn(f'font-desc="{mod.HUD_FONT}"', s)
+
+    def test_overlay_font_follows_the_hud_font_constant(self):
+        with patch.object(mod, "HUD_FONT", "Sans 26"):
+            s = mod.build_pipeline(5600, mod.FPV_CODEC, hud=True)
+        self.assertIn('font-desc="Sans 26"', s)
+
+    def test_letterbox_caps_precede_overlay_and_sink(self):
+        # 1280x720 and 1920x1080 inputs both reach the same add-borders caps,
+        # so neither is stretched: the chain is input-resolution independent.
+        s = mod.build_pipeline(5600, mod.FPV_CODEC, hud=True)
+        self.assertIn("videoscale add-borders=true", s)
+        self.assertLess(s.index("add-borders=true"), s.index("textoverlay"))
+        self.assertLess(
+            s.index("video/x-raw,width=1920,height=1200"),
+            s.index("textoverlay"),
+        )
+        self.assertLess(s.index("textoverlay"), s.index("autovideosink"))
+
     def test_hud_adds_overlay_only_when_requested(self):
         with_hud = mod.build_pipeline(5600, mod.FPV_CODEC, hud=True)
         self.assertIn("textoverlay name=hud", with_hud)
@@ -200,6 +226,7 @@ class TestVideoManagerLifecycle(unittest.TestCase):
         self.assertEqual(mgr.port, 5601)
         self.assertTrue(mgr.fullscreen)
         self.assertTrue(mgr.hud)
+        self.assertEqual(mgr.panel_size, mod.PANEL_SIZE)
 
     def test_start_disabled_does_nothing(self):
         mgr = mod.VideoManager(enabled=False)
@@ -548,6 +575,10 @@ class TestParseArgs(unittest.TestCase):
     def test_no_video(self):
         self.assertTrue(mod.parse_args(["--no-video"]).no_video)
 
+    def test_fullscreen_flag(self):
+        self.assertFalse(mod.parse_args([]).fullscreen)
+        self.assertTrue(mod.parse_args(["--fullscreen"]).fullscreen)
+
     def test_record_defaults_to_relative_directory(self):
         args = mod.parse_args(["--record"])
         self.assertEqual(args.record, "recordings")
@@ -571,8 +602,8 @@ class TestParseArgs(unittest.TestCase):
         with patch.object(mod.sys, "stdout", out), self.assertRaises(SystemExit):
             mod.parse_args(["--help"])
         help_text = out.text()
-        for flag in ("--host", "--port", "--no-video", "--record",
-                     "--bench", "--calibrate"):
+        for flag in ("--host", "--port", "--no-video", "--fullscreen",
+                     "--record", "--bench", "--calibrate"):
             self.assertIn(flag, help_text)
         self.assertNotIn("--no-arm", help_text)
 
@@ -587,39 +618,87 @@ class TestParseArgs(unittest.TestCase):
 
 
 class TestVideoFlagInteractions(unittest.TestCase):
-    """Section 4: --no-video wins over --record and says so."""
+    """Section 4: --no-video wins over --record/--fullscreen and says so."""
 
     def _resolve(self, *argv):
         out = Stdout()
         with patch.object(mod.sys, "stdout", out):
-            enabled, record_path = mod.resolve_video_options(
+            enabled, record_path, fullscreen = mod.resolve_video_options(
                 mod.parse_args(list(argv))
             )
-        return enabled, record_path, out.text()
+        return enabled, record_path, fullscreen, out.text()
 
-    def test_defaults_run_video_without_recording(self):
-        self.assertEqual(self._resolve(), (True, None, ""))
+    def test_defaults_run_video_without_recording_or_fullscreen(self):
+        self.assertEqual(self._resolve(), (True, None, False, ""))
 
     def test_no_video_disables_the_window(self):
-        self.assertEqual(self._resolve("--no-video"), (False, None, ""))
+        self.assertEqual(self._resolve("--no-video"), (False, None, False, ""))
 
     def test_record_enables_video_and_sets_the_path(self):
         self.assertEqual(
-            self._resolve("--record"), (True, mod.DEFAULT_RECORD_DIR, "")
+            self._resolve("--record"), (True, mod.DEFAULT_RECORD_DIR, False, "")
         )
 
     def test_record_with_explicit_directory(self):
         self.assertEqual(
-            self._resolve("--record", "/tmp/rec"), (True, "/tmp/rec", "")
+            self._resolve("--record", "/tmp/rec"), (True, "/tmp/rec", False, "")
         )
 
+    def test_fullscreen_reaches_the_video_options(self):
+        self.assertEqual(self._resolve("--fullscreen"), (True, None, True, ""))
+
     def test_no_video_with_record_is_ignored_with_a_warning(self):
-        enabled, record_path, output = self._resolve("--no-video", "--record")
+        enabled, record_path, _fullscreen, output = self._resolve(
+            "--no-video", "--record"
+        )
         self.assertEqual((enabled, record_path), (False, None))
         self.assertIn("--record ignored", output)
 
+    def test_no_video_with_fullscreen_makes_fullscreen_a_noop(self):
+        enabled, _record_path, fullscreen, _output = self._resolve(
+            "--no-video", "--fullscreen"
+        )
+        self.assertEqual((enabled, fullscreen), (False, False))
+
     def test_bench_does_not_change_video_options(self):
-        self.assertEqual(self._resolve("--bench"), (True, None, ""))
+        self.assertEqual(self._resolve("--bench"), (True, None, False, ""))
+
+
+class TestMainVideoWiring(unittest.TestCase):
+    """main() resolves the CLI flags and hands them to VideoManager."""
+
+    def _video_kwargs(self, *argv):
+        fake_pygame = MagicMock()
+        fake_pygame.joystick.get_count.return_value = 1
+        fake_pygame.joystick.Joystick.return_value = _CalibrationPad([0.0], [])
+        fake_video = MagicMock()
+        fake_video.port = mod.FPV_PORT
+        args = mod.parse_args(list(argv))
+        with patch.object(mod, "parse_args", return_value=args), \
+             patch.object(mod, "PYGAME_AVAILABLE", True), \
+             patch.object(mod, "PYMAVLINK_AVAILABLE", True), \
+             patch.object(mod, "pygame", fake_pygame), \
+             patch.object(mod.signal, "signal"), \
+             patch.object(mod, "VideoManager",
+                          return_value=fake_video) as video_cls, \
+             patch.object(mod, "MAVLinkSender"), \
+             patch.object(mod, "tick", return_value=False), \
+             patch.object(mod, "shutdown", side_effect=SystemExit), \
+             patch.object(mod.sys, "stdout", Stdout()):
+            with self.assertRaises(SystemExit):
+                mod.main()
+        return video_cls.call_args.kwargs
+
+    def test_fullscreen_and_hud_reach_the_video_manager(self):
+        kwargs = self._video_kwargs("--fullscreen", "--record", "/tmp/rec")
+        self.assertTrue(kwargs["fullscreen"])
+        self.assertTrue(kwargs["hud"])
+        self.assertEqual(kwargs["record_path"], "/tmp/rec")
+
+    def test_no_video_overrides_fullscreen(self):
+        kwargs = self._video_kwargs("--no-video", "--fullscreen")
+        self.assertFalse(kwargs["fullscreen"])
+        self.assertFalse(kwargs["hud"])
 
 
 class TestCalibrateShortCircuit(unittest.TestCase):

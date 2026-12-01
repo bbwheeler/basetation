@@ -18,11 +18,11 @@ per-channel slew limiting and a 500 ms watchdog.
 
 ## Status
 
-The script today accepts `--host`, `--port`, `--calibrate`, `--bench`,
-`--no-video` and `--record`. Video opens in its own GStreamer window next to an
-ANSI terminal HUD. The single-window HUD, the 1920x1200 letterboxing and the
-stream table arrive with the numbered steps in `docs/design.md`; none of that
-code exists yet.
+The script accepts `--host`, `--port`, `--calibrate`, `--bench`, `--no-video`,
+`--fullscreen` and `--record`. Video is letterboxed to the 1920x1200 panel with
+the HUD burned in by `textoverlay`; the terminal HUD is the fallback when video
+is off or GStreamer is missing. The stream table and `--stream` arrive with the
+numbered steps in `docs/design.md`.
 
 ## Install
 
@@ -49,6 +49,15 @@ python3 gcs_gamepad.py --host 10.0.0.7 --port 14550
 
 Defaults connect to `udpout:127.0.0.1:14550`, which is where `wfb_tx` listens
 on the ground station.
+
+`--fullscreen` builds the pipeline with `xvimagesink fullscreen=true`.
+`autovideosink` is a bin and does not expose the property, so the flag is
+resolved when the pipeline is parsed. With `--no-video` it has no effect. If
+`xvimagesink` is unavailable, the pipeline fails to parse and the terminal HUD
+takes over; use a kiosk window-manager rule for the video window instead.
+
+The feed keeps its aspect ratio: 1280x720 and 1920x1080 inputs both fill the
+panel width and leave bars at the top and bottom.
 
 ## Controls
 
@@ -119,6 +128,11 @@ gst-launch-1.0 audiotestsrc is-live=true ! opusenc ! rtpopuspay pt=97 \
 # watch what the app is sending
 python3 gcs_gamepad.py --bench
 ```
+
+The 1280x720 test feed should letterbox to 1920x1200 with bars at the top and
+bottom. Repeat with a 1920x1080 source, or run `--fullscreen` on the panel, to
+confirm the window fills the display without stretching and the HUD stays
+readable from arm's length.
 
 ## License
 

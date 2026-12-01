@@ -45,6 +45,12 @@ LINK_RETRY_INTERVAL = 1.0           # seconds between MAVLink connect attempts
 SYSTEM_ID           = 255           # GCS MAVLink system ID
 HUD_INTERVAL        = 0.1           # seconds between HUD refreshes (10 Hz)
 
+# 7" panel: the single source for letterboxing and the overlay font. Pango
+# sizes are points; "Sans 30" is about a 40 px em box at 96 DPI, readable from
+# arm's length on a 323 ppi panel. Do not go below 26.
+PANEL_SIZE = (1920, 1200)
+HUD_FONT   = "Sans 30"
+
 # PWM range
 MAV_MIN     = 1000
 MAV_CENTRE  = 1500
@@ -187,7 +193,7 @@ FPV_CODEC = Codec(
 
 
 def build_pipeline(port, codec, kind="video", *, record_path=None,
-                   panel_size=(1920, 1200), hud=False, fullscreen=False) -> str:
+                   panel_size=PANEL_SIZE, hud=False, fullscreen=False) -> str:
     """Return a ``gst_parse_launch`` description for one RTP stream.
 
     Pure string work: no GStreamer call and no filesystem access, so the
@@ -214,7 +220,7 @@ def build_pipeline(port, codec, kind="video", *, record_path=None,
         ]
         if hud:
             chain.append(
-                'textoverlay name=hud markup=true font-desc="Sans 30" '
+                f'textoverlay name=hud markup=true font-desc="{HUD_FONT}" '
                 "shaded-background=true halignment=left valignment=bottom "
                 "xpad=24 ypad=16"
             )
@@ -238,7 +244,7 @@ class VideoManager:
     def __init__(self, enabled: bool = True, *, port: int = FPV_PORT,
                  codec: Codec = FPV_CODEC, kind: str = "video",
                  record_path: str | None = None, fullscreen: bool = False,
-                 hud: bool = False, panel_size=(1920, 1200)):
+                 hud: bool = False, panel_size=PANEL_SIZE):
         """Store configuration only: no GStreamer, no thread, no file I/O."""
         self.requested   = enabled
         self.port        = port
@@ -756,6 +762,8 @@ def parse_args(argv=None):
     parser.add_argument("--bench",     action="store_true",
                         help="Bench only: arm at startup, arm gate and 0.5 s input watchdog off")
     parser.add_argument("--no-video",  action="store_true",  help="Disable the FPV video window (terminal HUD only)")
+    parser.add_argument("--fullscreen", action="store_true",
+                        help="Ask the video sink to go fullscreen (xvimagesink)")
     parser.add_argument("--record",    nargs="?", const=DEFAULT_RECORD_DIR,
                         default=None, metavar="DIR",
                         help=f"Record the FPV stream to DIR (default ./{DEFAULT_RECORD_DIR})")
@@ -763,15 +771,17 @@ def parse_args(argv=None):
 
 
 def resolve_video_options(args):
-    """Apply the section-4 flag rules; return ``(video_enabled, record_path)``.
+    """Apply the section-4 flag rules; return ``(video, record_path, fullscreen)``.
 
     ``--no-video`` disables the FPV stream, so ``--record`` has nothing to
     record: warn once and drop the path rather than silently writing nothing.
+    Fullscreen then has no effect, so it too is cleared.
     """
-    if args.no_video and args.record:
-        print(clr("  --record ignored: --no-video disables the FPV stream.", YELLOW))
-        return False, None
-    return not args.no_video, args.record
+    if args.no_video:
+        if args.record:
+            print(clr("  --record ignored: --no-video disables the FPV stream.", YELLOW))
+        return False, None, False
+    return True, args.record, args.fullscreen
 
 
 def tick(events, js, state: ControllerState, video_mgr: VideoManager,
@@ -835,11 +845,11 @@ def main():
                   "controller (pip install pygame pymavlink).\n", RED))
         sys.exit(1)
 
-    video_enabled, record_path = resolve_video_options(args)
+    video_enabled, record_path, fullscreen = resolve_video_options(args)
 
     # ── Init pygame & video management ─────────────────────────────────────
     video_mgr = VideoManager(video_enabled, record_path=record_path,
-                             hud=video_enabled)
+                             hud=video_enabled, fullscreen=fullscreen)
     pygame.init()
     pygame.joystick.init()
 
