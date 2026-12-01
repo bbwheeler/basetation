@@ -346,15 +346,17 @@ class TestTick(unittest.TestCase):
     NEUTRAL_AXES = (0.0, 0.0, 0.0, 0.0, -1.0, -1.0)
 
     def _tick(self, events=(), axes=None, state=None, bench=False,
-              link_state=mod.LINK_UP):
+              link_state=mod.LINK_UP, video_mgr=None, hud_ctx=None):
         state = state if state is not None else mod.ControllerState()
         js = FakeJoystick(self.NEUTRAL_AXES if axes is None else axes)
-        video_mgr = MagicMock(enabled=False, running=False)
+        if video_mgr is None:
+            video_mgr = MagicMock(enabled=False, running=False)
         out = Stdout()
         with patch.object(mod.sys, "stdout", out):
             keep_running = mod.tick(
                 list(events), js, state, video_mgr,
-                _hud_ctx(_FakeSender(link_state), bench),
+                hud_ctx if hud_ctx is not None
+                else _hud_ctx(_FakeSender(link_state), bench),
             )
         return keep_running, state, out
 
@@ -440,6 +442,67 @@ class TestTick(unittest.TestCase):
         state.armed = True
         _, _state, out = self._tick(bench=True, state=state)
         self.assertIn("--bench", out.text())
+
+    def test_video_overlay_replaces_the_terminal_when_running(self):
+        state = mod.ControllerState()
+        state.armed = True
+        video_mgr = MagicMock(enabled=True, running=False)
+        video_mgr.set_hud.return_value = True
+        _, _state, out = self._tick(state=state, video_mgr=video_mgr)
+
+        self.assertIn("ARMED", video_mgr.set_hud.call_args[0][0])
+        self.assertIn("<span", video_mgr.set_hud.call_args[0][0])
+        self.assertEqual(out.text(), "")
+
+    def test_terminal_fallback_when_the_overlay_is_absent(self):
+        state = mod.ControllerState()
+        state.armed = True
+        video_mgr = MagicMock(enabled=True, running=False)
+        video_mgr.set_hud.return_value = False  # pipeline has no hud element
+        _, _state, out = self._tick(state=state, video_mgr=video_mgr)
+        self.assertIn("ARMED", out.text())
+
+    def test_hud_refreshes_at_ten_hertz(self):
+        state = mod.ControllerState()
+        js = FakeJoystick(self.NEUTRAL_AXES)
+        video_mgr = MagicMock(enabled=False, running=False)
+        ctx = _hud_ctx(_FakeSender())
+        out = Stdout()
+        times = iter([100.0, 100.05, 100.2])
+        with patch.object(mod.time, "monotonic", side_effect=lambda: next(times)), \
+             patch.object(mod.sys, "stdout", out):
+            for _ in range(3):
+                mod.tick([], js, state, video_mgr, ctx)
+
+        self.assertEqual(out.text().count("\033[2J"), 2)
+
+
+class TestVideoSetHud(unittest.TestCase):
+    """set_hud() writes Pango markup into the pipeline's named overlay."""
+
+    def _manager(self, enabled=True, overlay=None):
+        mgr = mod.VideoManager.__new__(mod.VideoManager)
+        mgr.enabled = enabled
+        mgr.pipeline = MagicMock()
+        mgr.pipeline.get_by_name.return_value = overlay
+        return mgr
+
+    def test_pushes_markup_into_the_hud_element(self):
+        overlay = MagicMock()
+        mgr = self._manager(overlay=overlay)
+        self.assertTrue(mgr.set_hud("<span>ARMED</span>"))
+        mgr.pipeline.get_by_name.assert_called_once_with("hud")
+        overlay.set_property.assert_called_once_with(
+            "text", "<span>ARMED</span>"
+        )
+
+    def test_missing_overlay_returns_false(self):
+        self.assertFalse(self._manager(overlay=None).set_hud("<span>x</span>"))
+
+    def test_before_start_or_when_disabled_it_is_inert(self):
+        mgr = mod.VideoManager()
+        self.assertFalse(mgr.set_hud("<span>x</span>"))
+        self.assertFalse(self._manager(enabled=False).set_hud("<span>x</span>"))
 
 
 class TestShutdown(unittest.TestCase):

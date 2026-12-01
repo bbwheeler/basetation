@@ -43,6 +43,7 @@ RC_SEND_INTERVAL    = 0.015625      # seconds between RC overrides (64 Hz)
 RC_TIMEOUT          = 0.5           # seconds without input → send neutral
 LINK_RETRY_INTERVAL = 1.0           # seconds between MAVLink connect attempts
 SYSTEM_ID           = 255           # GCS MAVLink system ID
+HUD_INTERVAL        = 0.1           # seconds between HUD refreshes (10 Hz)
 
 # PWM range
 MAV_MIN     = 1000
@@ -87,7 +88,6 @@ RED    = "\033[31m"
 GREEN  = "\033[32m"
 YELLOW = "\033[33m"
 CYAN   = "\033[36m"
-WHITE  = "\033[37m"
 GREY   = "\033[90m"
 
 def clr(text, *codes): return "".join(codes) + str(text) + RESET
@@ -309,6 +309,25 @@ class VideoManager:
                 break
         self.pipeline.set_state(Gst.State.NULL)
         print("[VideoThread] Video loop stopped.")
+
+    def set_hud(self, markup: str) -> bool:
+        """Push Pango markup into the pipeline's ``hud`` textoverlay.
+
+        Called from the main thread at 10 Hz; GStreamer property writes are
+        thread-safe, so the video thread only runs the bus watch. Returns
+        False when there is no live overlay, which makes the caller fall back
+        to the terminal HUD.
+        """
+        if not self.enabled or self.pipeline is None:
+            return False
+        try:
+            overlay = self.pipeline.get_by_name("hud")
+            if overlay is None:
+                return False
+            overlay.set_property("text", markup)
+        except Exception:
+            return False
+        return True
 
     def handle_bus_message(self, msg) -> bool:
         """Handle one bus message; return False when the stream is finished."""
@@ -603,77 +622,129 @@ def legend_rows() -> list[str]:
     return [f"   {left:<{width}}  → {action}" for left, action in entries]
 
 
-def render_hud(
-    state: ControllerState,
-    js_name: str,
-    conn_str: str,
-    bench: bool = False,
-    video_mgr: VideoManager | None = None,
-    link_state: str = LINK_DOWN,
-):
-    with state.lock:
-        steer  = state.steering_mav
-        thr    = state.throttle_mav
-        armed  = state.armed
-        estop  = state.estop
+# Row styles are renderer-independent: hud_rows() names a style, render_ansi
+# maps it to ANSI codes and render_pango to a markup span.
+ANSI_STYLES = {
+    "ok":     (GREEN, BOLD),
+    "warn":   (YELLOW, BOLD),
+    "error":  (RED, BOLD),
+    "value":  (YELLOW,),
+    "muted":  (GREY,),
+    "legend": (GREY,),
+}
 
-    # Recording indicator
-    if (video_mgr and video_mgr.enabled
-            and hasattr(video_mgr, 'output_file_str')
-            and video_mgr.output_file_str):
-        ts = datetime.now().strftime('%H:%M:%S') if video_mgr.running else "[SAVED]"
-        rec_line = clr(f"  Video   RECORDED ({ts})", GREEN) + f"  → {os.path.basename(video_mgr.output_file_str)}"
-    else:
-        rec_line = ""
+PANGO_STYLES = {
+    "ok":     'foreground="lime" weight="bold" size="x-large"',
+    "warn":   'foreground="yellow" weight="bold" size="x-large"',
+    "error":  'foreground="red" weight="bold" size="x-large"',
+    "value":  'foreground="#ffe066"',
+    "muted":  'foreground="#b0b0b0"',
+    "legend": 'foreground="#909090"',
+}
+
+
+def recording_label(video_mgr) -> str | None:
+    """One-line recording state for the HUD, or None when not recording."""
+    path = getattr(video_mgr, "output_file_str", "")
+    if not getattr(video_mgr, "enabled", False) or not path:
+        return None
+    name = os.path.basename(path)
+    if getattr(video_mgr, "running", False):
+        return f"REC {datetime.now():%H:%M:%S} {name}"
+    return f"REC [SAVED] {name}"
+
+
+def hud_rows(
+    state: ControllerState,
+    ctx: dict,
+    link: str,
+    rec: str | None = None,
+) -> list[tuple[str, str]]:
+    """The HUD as logical ``(text, style)`` rows, shared by both renderers.
+
+    Four rows plus the key legend: status, steering, throttle, and a
+    connection/video/recording line. The legend is only useful before arming,
+    so it is dropped once the vehicle is live.
+    """
+    with state.lock:
+        steer = state.steering_mav
+        thr   = state.throttle_mav
+        armed = state.armed
+        estop = state.estop
 
     if estop:
-        status = clr(" ● ESTOP ", RED, BOLD)
-    elif bench:
-        status = clr(" ● ARMED (--bench) ", GREEN, BOLD)
+        status, style = " ● ESTOP ", "error"
+    elif armed and ctx.get("bench", False):
+        status, style = " ● ARMED (--bench) ", "ok"
     elif armed:
-        status = clr(" ● ARMED ", GREEN, BOLD)
+        status, style = " ● ARMED ", "ok"
     else:
-        arm_index, arm_label, _ = BUTTONS["arm"]
-        status = clr(
-            f" ○ DISARMED — press {arm_label} (button {arm_index}) to arm! ",
-            YELLOW, BOLD,
+        index, label, _action = BUTTONS["arm"]
+        status, style = (
+            f" ○ DISARMED — press {label} (button {index}) to arm! ", "warn"
         )
 
-    if link_state == LINK_UP:
-        link = clr(" ● link up ", GREEN, BOLD)
-    else:
-        link = clr(" ● link DOWN — retrying ", RED, BOLD)
+    link_text = "link up" if link == LINK_UP else "link DOWN — retrying"
+    port = ctx.get("video_port")
+    video_text = f"video {port}" if port else "video off"
+    info = "  ·  ".join(
+        [ctx.get("conn_str", "?"), ctx.get("js_name", "?"), link_text, video_text]
+    )
+    if rec:
+        info += "  ·  " + rec
 
-    lines = [
-        "",
-        clr("  ╔══════════════════════════════════════╗", CYAN),
-        clr("  ║   GCS GAMEPAD CONTROLLER             ║", CYAN),
-        clr("  ╚══════════════════════════════════════╝", CYAN),
-        f"  {clr('Vehicle :', GREY)} {clr(conn_str, WHITE)}",
-        f"  {clr('Gamepad :', GREY)} {clr(js_name, WHITE)}",
-        f"  {clr('Status  :', GREY)} {status}",
-        f"  {clr('Link    :', GREY)} {link}",
+    rows = [
+        (status, style),
+        (f"Steering CH1 {steer:4d}µs  {mav_bar(steer)}", "value"),
+        (f"Throttle CH3 {thr:4d}µs  {mav_bar(thr)}", "value"),
+        (info, "muted"),
     ]
-    if rec_line:
-        lines.append(rec_line)
-    lines.extend([
-        "",
-        f"  {clr('Steering ', GREY)}CH1  {clr(f'{steer:4d}µs', YELLOW)}  {mav_bar(steer)}",
-        f"  {clr('Throttle ', GREY)}CH3  {clr(f'{thr:4d}µs',   YELLOW)}  {mav_bar(thr)}",
-        "",
-        clr("  Controls:", GREY),
-        *[clr(row, GREY) for row in legend_rows()],
-        "",
-    ])
+    if not armed:
+        rows.extend((row, "legend") for row in legend_rows())
+    return rows
 
-    # Move cursor up to overwrite previous HUD, then clear each line and rewrite
-    # it top-to-bottom. Using \033[K (clear to end of line) instead of \033[J
-    # (clear below) so we don't wipe video output or other terminal content
-    # underneath our HUD block.
-    sys.stdout.write(f"\033[{len(lines)}A")
-    for line in lines:
-        sys.stdout.write("\r\033[K" + line + "\n")
+
+def render_ansi(rows: list[tuple[str, str]]) -> str:
+    """Terminal renderer: clear the screen, home, draw the rows in colour."""
+    lines = [
+        "  " + clr(text, *ANSI_STYLES.get(style, ()))
+        for text, style in rows
+    ]
+    return "\033[2J\033[H" + "\n".join(lines) + "\n"
+
+
+def escape_markup(text: str) -> str:
+    """Escape Pango markup metacharacters in interpolated HUD values."""
+    return (
+        str(text).replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def render_pango(rows: list[tuple[str, str]]) -> str:
+    """Video renderer: Pango markup for ``textoverlay markup=true``."""
+    lines = []
+    for text, style in rows:
+        escaped = escape_markup(text)
+        attrs = PANGO_STYLES.get(style)
+        lines.append(f"<span {attrs}>{escaped}</span>" if attrs else escaped)
+    return "\n".join(lines)
+
+
+def refresh_hud(state: ControllerState, video_mgr: VideoManager, hud_ctx: dict):
+    """Draw once: the video overlay when it is live, else the terminal.
+
+    Called from the main loop at ``HUD_INTERVAL`` (10 Hz). Both outputs come
+    from the same ``hud_rows()``, so the fallback cannot show stale content.
+    """
+    link = getattr(hud_ctx.get("sender"), "link_state", LINK_DOWN)
+    rows = hud_rows(state, hud_ctx, link, recording_label(video_mgr))
+    if video_mgr.enabled and video_mgr.set_hud(render_pango(rows)):
+        return
+    sys.stdout.write(render_ansi(rows))
     sys.stdout.flush()
+
 
 # ─── Main loop ────────────────────────────────────────────────────────────────
 
@@ -708,9 +779,11 @@ def tick(events, js, state: ControllerState, video_mgr: VideoManager,
     """One main-loop iteration; return False when the window was closed.
 
     ``hud_ctx`` is what the HUD needs beyond the live state: ``js_name``,
-    ``conn_str``, the ``bench`` flag and the ``sender`` whose ``link_state`` is
-    reported. Splitting the loop body out means button dispatch, axis handling
-    and the HUD refresh are unit tests with synthetic events and a stub pad.
+    ``conn_str``, the ``bench`` flag, the ``video_port`` and the ``sender``
+    whose ``link_state`` is reported. It also carries ``last_hud_ts``, so the
+    HUD refresh stays at ``HUD_INTERVAL`` inside the 60 Hz loop. Splitting the
+    loop body out means button dispatch, axis handling and the HUD refresh are
+    unit tests with synthetic events and a stub pad.
     """
     for event in events:
         if event.type == pygame.QUIT:
@@ -719,21 +792,17 @@ def tick(events, js, state: ControllerState, video_mgr: VideoManager,
             if apply_button(state, event.button) == "estop":
                 print(clr("\n  ⚠  EMERGENCY STOP", RED, BOLD))
 
+    now = time.monotonic()
     steer_mav, thr_mav, stick_active = read_controls(js)
     with state.lock:
         state.steering_mav = steer_mav
         state.throttle_mav = thr_mav
         if stick_active:
-            state.last_input_ts = time.monotonic()
+            state.last_input_ts = now
 
-    render_hud(
-        state,
-        hud_ctx.get("js_name", "?"),
-        hud_ctx.get("conn_str", "?"),
-        bench=hud_ctx.get("bench", False),
-        video_mgr=video_mgr,
-        link_state=getattr(hud_ctx.get("sender"), "link_state", LINK_DOWN),
-    )
+    if now - hud_ctx.get("last_hud_ts", 0.0) >= HUD_INTERVAL:
+        hud_ctx["last_hud_ts"] = now
+        refresh_hud(state, video_mgr, hud_ctx)
     return True
 
 
@@ -769,7 +838,8 @@ def main():
     video_enabled, record_path = resolve_video_options(args)
 
     # ── Init pygame & video management ─────────────────────────────────────
-    video_mgr = VideoManager(video_enabled, record_path=record_path)
+    video_mgr = VideoManager(video_enabled, record_path=record_path,
+                             hud=video_enabled)
     pygame.init()
     pygame.joystick.init()
 
@@ -798,10 +868,12 @@ def main():
         state.armed = True
     sender = MAVLinkSender(conn_str, state, bench=args.bench)
     hud_ctx = {
-        "js_name":  js_name,
-        "conn_str": conn_str,
-        "bench":    args.bench,
-        "sender":   sender,
+        "js_name":     js_name,
+        "conn_str":    conn_str,
+        "bench":       args.bench,
+        "sender":      sender,
+        "video_port":  None,
+        "last_hud_ts": 0.0,
     }
 
     def on_signal(signum, frame):
@@ -811,10 +883,8 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
 
     video_mgr.start()
+    hud_ctx["video_port"] = video_mgr.port if video_mgr.enabled else None
     sender.start()
-
-    # Print blank lines that the HUD will overwrite
-    print("\n" * 20)
 
     clock = pygame.time.Clock()
 

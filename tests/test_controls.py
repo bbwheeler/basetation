@@ -4,129 +4,181 @@
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import FakeJoystick, Stdout
+from support import FakeJoystick
 
 import gcs_gamepad as mod
 
 
-class TestRenderHudDisarmed(unittest.TestCase):
-
-    def test_disarmed_status_includes_arm_prompt(self):
-        out = Stdout()
-        state = mod.ControllerState()  # not armed
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(state, "TestGamepad", "udpout://127.0.0.1:14550")
-
-        output = out.text()
-        self.assertIn("DISARMED", output)
-        self.assertIn("arm", output.lower())
+def _hud_ctx(bench=False, video_port=5600):
+    """The subset of hud_ctx that hud_rows() reads."""
+    return {
+        "js_name":    "TestGamepad",
+        "conn_str":   "udpout:127.0.0.1:14550",
+        "bench":      bench,
+        "video_port": video_port,
+    }
 
 
-class TestRenderHudArmed(unittest.TestCase):
+def _rows(state=None, *, link=mod.LINK_DOWN, rec=None, bench=False,
+          video_port=5600):
+    state = state if state is not None else mod.ControllerState()
+    return mod.hud_rows(state, _hud_ctx(bench, video_port), link, rec)
+
+
+def _text(rows):
+    return "\n".join(text for text, _style in rows)
+
+
+class TestHudRows(unittest.TestCase):
+    """hud_rows() is the single source of HUD content for both renderers."""
+
+    def test_disarmed_status_prompts_for_the_arm_button(self):
+        index, label, _action = mod.BUTTONS["arm"]
+        rows = _rows()
+        status = rows[0][0]
+        self.assertIn("DISARMED", status)
+        self.assertIn(label, status)
+        self.assertIn(f"button {index}", status)
+        self.assertEqual(rows[0][1], "warn")
 
     def test_armed_status(self):
-        out = Stdout()
         state = mod.ControllerState()
         state.armed = True
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(state, "TestGamepad", "udpout://127.0.0.1:14550")
+        rows = _rows(state)
+        self.assertIn("ARMED", rows[0][0])
+        self.assertNotIn("DISARMED", rows[0][0])
+        self.assertEqual(rows[0][1], "ok")
 
-        output = out.text()
-        self.assertIn("ARMED", output)
+    def test_bench_status_names_the_flag(self):
+        state = mod.ControllerState()
+        state.armed = True
+        self.assertIn("--bench", _rows(state, bench=True)[0][0])
 
-
-class TestRenderHudEstop(unittest.TestCase):
-
-    def test_estop_status(self):
-        out = Stdout()
+    def test_estop_status_wins_over_armed(self):
         state = mod.ControllerState()
         state.armed = True
         state.estop = True
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(state, "TestGamepad", "udpout://127.0.0.1:14550")
+        rows = _rows(state)
+        self.assertIn("ESTOP", rows[0][0])
+        self.assertEqual(rows[0][1], "error")
 
-        output = out.text()
-        self.assertIn("ESTOP", output)
+    def test_channel_rows_show_microsecond_values_and_bars(self):
+        state = mod.ControllerState()
+        state.steering_mav = 2000
+        state.throttle_mav = 1100
+        text = _text(_rows(state))
+        self.assertIn("Steering", text)
+        self.assertIn("2000µs", text)
+        self.assertIn("Throttle", text)
+        self.assertIn("1100µs", text)
+        self.assertIn(mod.mav_bar(2000), text)
 
+    def test_link_state_is_reported(self):
+        self.assertIn("link up", _text(_rows(link=mod.LINK_UP)))
+        self.assertIn("link DOWN", _text(_rows(link=mod.LINK_DOWN)))
 
-class TestRenderHudVideo(unittest.TestCase):
+    def test_video_port_is_reported(self):
+        self.assertIn("video 5600", _text(_rows(video_port=5600)))
+        self.assertIn("video off", _text(_rows(video_port=None)))
 
-    def test_video_line_appears_when_enabled(self):
-        out = Stdout()
-        mock_vm = MagicMock(spec=mod.VideoManager)
-        mock_vm.enabled = True
-        mock_vm.running = False  # stopped recording at moment of snapshot
-        mock_vm.output_file_str = "/tmp/test_recording_2026.mkv"  # matches source code
+    def test_recording_line_only_when_recording(self):
+        self.assertNotIn("REC", _text(_rows(rec=None)))
+        recording = _text(_rows(rec="REC 12:00:00 flight.mkv"))
+        self.assertIn("REC 12:00:00 flight.mkv", recording)
 
+    def test_legend_is_shown_while_disarmed(self):
+        text = _text(_rows())
+        for row in mod.legend_rows():
+            self.assertIn(row, text)
+
+    def test_legend_is_hidden_while_armed(self):
         state = mod.ControllerState()
         state.armed = True
-
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(state, "TestGamepad", "udpout://127.0.0.1:14550", video_mgr=mock_vm)
-
-        output = out.text()
-        self.assertIn("Video", output)
+        text = _text(_rows(state))
+        for row in mod.legend_rows():
+            self.assertNotIn(row, text)
 
 
-class TestRenderHudNoVideo(unittest.TestCase):
+class TestRenderAnsi(unittest.TestCase):
+    """The terminal renderer clears, homes, then draws the rows in colour."""
 
-    def test_no_video_line_when_disabled(self):
+    def test_clears_and_redraws_from_home(self):
+        out = mod.render_ansi([("hello", "muted")])
+        self.assertTrue(out.startswith("\033[2J\033[H"))
+        self.assertIn("hello", out)
+        self.assertTrue(out.endswith("\n"))
+
+    def test_styles_emit_ansi_colours(self):
+        out = mod.render_ansi([("armed", "ok"), ("stopped", "error")])
+        self.assertIn(mod.GREEN + mod.BOLD + "armed" + mod.RESET, out)
+        self.assertIn(mod.RED + mod.BOLD + "stopped" + mod.RESET, out)
+
+    def test_unknown_style_is_plain_text(self):
+        out = mod.render_ansi([("plain", "mystery")])
+        self.assertIn("plain", out)
+        self.assertNotIn("\033[3", out)
+
+    def test_renders_the_same_rows_as_pango(self):
+        rows = _rows()
+        ansi = mod.render_ansi(rows)
+        pango = mod.render_pango(rows)
+        for text, _style in rows:
+            self.assertIn(text, ansi)
+            self.assertIn(text.replace("&", "&amp;"), pango)
+
+
+class TestRenderPango(unittest.TestCase):
+    """Pango markup for textoverlay; every interpolated value is escaped."""
+
+    def test_escapes_markup_characters(self):
+        out = mod.render_pango([("a < b & c > d", "muted")])
+        self.assertIn("&lt;", out)
+        self.assertIn("&amp;", out)
+        self.assertIn("&gt;", out)
+        self.assertNotIn("< b", out)
+
+    def test_status_line_uses_the_large_span(self):
         state = mod.ControllerState()
         state.armed = True
-        mock_vm = MagicMock(spec=mod.VideoManager)
-        mock_vm.enabled = False
+        self.assertIn('size="x-large"', mod.render_pango(_rows(state)))
 
-        with patch.object(mod.sys, "stdout") as mock_stdout:
-            mod.render_hud(state, "TestGamepad", "udpout://127.0.0.1:14550", video_mgr=mock_vm)
+    def test_rows_are_separated_by_newlines(self):
+        out = mod.render_pango([("one", "muted"), ("two", "muted")])
+        self.assertEqual(out.count("\n"), 1)
+        self.assertLess(out.index("one"), out.index("two"))
 
-        # Verify cursor-up escape sequence was called (meaning lines were counted properly)
-        mock_stdout.write.assert_called()
-
-
-class TestRenderHudRecording(unittest.TestCase):
-    """render_hud(video_mgr=...) reaches the recording line."""
-
-    def test_recording_line_shows_saved_file_name(self):
-        out = Stdout()
-        mock_vm = MagicMock(spec=mod.VideoManager)
-        mock_vm.enabled = True
-        mock_vm.running = False
-        mock_vm.output_file_str = "/tmp/test_recording_2026.mkv"
-
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(
-                mod.ControllerState(), "TestGamepad", "udpout:127.0.0.1:14550",
-                video_mgr=mock_vm,
-            )
-
-        rendered = out.text()
-        self.assertIn("test_recording_2026.mkv", rendered)
-        self.assertIn("[SAVED]", rendered)
+    def test_plain_style_has_no_span(self):
+        self.assertEqual(mod.render_pango([("plain", "mystery")]), "plain")
 
 
-class TestRenderHudLink(unittest.TestCase):
-    """The HUD must not claim a vehicle when the sender has no link."""
+class TestRecordingLabel(unittest.TestCase):
+    """The recording label is only present when a file is being written."""
 
-    def _render(self, **kwargs):
-        out = Stdout()
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(
-                mod.ControllerState(), "TestGamepad", "udpout:127.0.0.1:14550",
-                **kwargs,
-            )
-        return out.text()
+    def _manager(self, **kwargs):
+        mgr = MagicMock(spec=mod.VideoManager)
+        mgr.enabled = kwargs.get("enabled", True)
+        mgr.running = kwargs.get("running", True)
+        mgr.output_file_str = kwargs.get("path", "/tmp/rec/flight.mkv")
+        return mgr
 
-    def test_link_up(self):
-        self.assertIn("link up", self._render(link_state=mod.LINK_UP))
+    def test_no_label_without_video(self):
+        self.assertIsNone(mod.recording_label(self._manager(enabled=False)))
 
-    def test_link_down_by_default(self):
-        self.assertIn("link DOWN", self._render())
+    def test_no_label_without_a_file(self):
+        self.assertIsNone(mod.recording_label(self._manager(path="")))
 
-    def test_link_down(self):
-        self.assertIn("link DOWN", self._render(link_state=mod.LINK_DOWN))
+    def test_live_recording_names_the_file(self):
+        label = mod.recording_label(self._manager())
+        self.assertIn("REC", label)
+        self.assertIn("flight.mkv", label)
+
+    def test_saved_recording_is_marked(self):
+        label = mod.recording_label(self._manager(running=False))
+        self.assertIn("[SAVED]", label)
+        self.assertIn("flight.mkv", label)
 
 
 class TestHudLegend(unittest.TestCase):
@@ -140,16 +192,6 @@ class TestHudLegend(unittest.TestCase):
             self.assertIn(action, rows)
         self.assertNotIn("START", rows)
         self.assertNotIn("BACK", rows)
-
-    def test_render_hud_prints_legend_rows(self):
-        out = Stdout()
-        with patch.object(mod.sys, "stdout", out):
-            mod.render_hud(
-                mod.ControllerState(), "TestGamepad", "udpout:127.0.0.1:14550"
-            )
-        rendered = out.text()
-        for row in mod.legend_rows():
-            self.assertIn(row.strip(), rendered)
 
 
 class TestAxisGuards(unittest.TestCase):
