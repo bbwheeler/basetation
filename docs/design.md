@@ -82,9 +82,11 @@ Threads:
 | `VideoManager` | event driven | one GStreamer pipeline and its bus, one per stream |
 
 Shared state lives in `ControllerState` (steering µs, throttle µs, armed,
-estop, last input timestamp, one `threading.Lock`). The main thread writes it,
-the sender reads a snapshot, the HUD reads a snapshot. The HUD redraws every
-loop iteration today; the target is 10 Hz (section 8, step 10).
+estop, last input timestamp, one `threading.RLock` — reentrant so the signal
+handler in `shutdown()` cannot deadlock against the main loop holding the
+lock, exclusive across threads as before). The main thread writes it,
+the sender reads a snapshot, the HUD reads a snapshot. The HUD redraws at
+10 Hz (`HUD_INTERVAL = 0.1`).
 
 Integration points with WFB-NG are two UDP sockets and nothing else:
 
@@ -102,7 +104,7 @@ restarted underneath the GCS without restarting the GCS.
 ## 2. Defects to fix
 
 Ordered by operator risk. Every item is fixed in a numbered step from
-section 8.
+section 8, except the two review findings at the end of this section.
 
 ### P0: can hurt the vehicle or the operator
 
@@ -159,6 +161,21 @@ section 8.
 13. HUD redraw uses a printed block of 20 blank lines plus a cursor-up count.
     Clearing the screen once and redrawing from home is shorter and cannot
     desync. (Step 10)
+
+### Review findings (fixed after the implementation)
+
+14. **SIGINT while the main loop holds the state lock deadlocked the
+    shutdown.** Python runs signal handlers on the main thread; if `tick()`
+    or `hud_rows()` held `state.lock` when Ctrl+C landed, `shutdown()`'s
+    call to `safe_neutral()` on that same thread waited forever.
+    `ControllerState.lock` is now a `threading.RLock`: reentrant on one
+    thread (so the handler gets in), exclusive across threads (the sender
+    still blocks).
+15. **A missing GStreamer runtime killed `main()` with a traceback.**
+    `VideoManager.start()` called `Gst.init()` outside its guarded block, so
+    gi present but libgstreamer absent raised instead of falling back to the
+    terminal HUD. Init and `parse_launch` now share one try block and the
+    stream stays disabled either way.
 
 ---
 
@@ -281,14 +298,15 @@ docs/design.md
 
 Splitting the module into a package buys nothing at this size: there is one
 entry point, one operator, and no import surface for other projects. Keep it
-one file and keep that file under 500 lines.
+one file. (After steps 10–13 — streams, HUD rows, CLI — the file is about
+1100 lines; the single module still reads top to bottom in the order above.)
 
 CLI surface after the work:
 
 ```
 --host HOST          vehicle/relay address (default 127.0.0.1)
 --port PORT          MAVLink UDP port (default 14550)
---video / --no-video FPV window on/off (default on when GStreamer present)
+--no-video           FPV window off (default on when GStreamer present)
 --fullscreen         ask the video sink to go fullscreen
 --record [DIR]       record the FPV stream to DIR (default ./recordings)
 --bench              sticks live immediately, arm gate and input watchdog off
@@ -573,7 +591,11 @@ audio sink.
 
 ## 8. Implementation steps
 
-Thirteen steps, four phases. Each ends in a green test run and a commit.
+Thirteen steps, four phases. All 13 are implemented on branch
+`simplify-and-integrate` (commits `a0e0ae9`…`b6d0018`, plus post-review
+fixes); this section is kept as the record of the intended order and of
+what each step was verified against.
+Each ends in a green test run and a commit.
 Verification command unless stated otherwise:
 
 ```bash

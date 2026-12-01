@@ -45,20 +45,19 @@ button, and disables the 0.5 s input watchdog. Use it only on a bench.
   mapped to them. robocontrol maps 0 and 65535 to its configured neutral, but
   the GCS sends 1500 so the HUD and the vehicle agree.
 - Disarmed, estop, and a 0.5 s input timeout all send 1500/1500.
-- Video comes from WFB-NG as H264 RTP on UDP 5600 (payload 96). Today it runs
-  in its own GStreamer window with a terminal HUD beside it. The target (see
-  `docs/design.md`) is one fullscreen window with the HUD burned into the
-  video by `textoverlay`, built by `build_stream_pipeline()`; the CLI flags
-  listed above (`--no-video`, `--fullscreen`, `--record`, `--stream`,
-  `--bench`) land with those steps. The script today accepts `--host`,
-  `--port`, `--calibrate`, `--bench`, `--no-video` and `--record`.
-- Panels are 1920x1200. Target: video letterboxed to that size with a HUD font
-  sized for it (see `docs/design.md` section 3). Today the video window has no
-  size or position control.
+- Video comes from WFB-NG as H264 RTP on UDP 5600 (payload 96). It runs in one
+  GStreamer window per displayed stream, letterboxed to the panel, with the
+  HUD burned into the video by `textoverlay` (`build_stream_pipeline()`); the
+  terminal HUD is the fallback (`--no-video`, missing GStreamer, or no
+  displayed stream). The script accepts `--host`, `--port`, `--calibrate`,
+  `--bench`, `--no-video`, `--fullscreen`, `--record [DIR]` and the repeatable
+  `--stream NAME:PORT:CODEC:KIND[:display]`.
+- Panels are 1920x1200 (`PANEL_SIZE`): `videoscale add-borders=true`
+  letterboxes the feed to that size and the overlay font is
+  `HUD_FONT = "Sans 30"` (see `docs/design.md` section 3).
 - The gamepad mapping (axis 0 steer, axes 4/5 triggers, buttons 6/7
-  disarm/arm, button 1 estop) is currently constants at the top of the module
-  plus hardcoded checks in the loop; the target is one table that also
-  generates the on-screen legend. Verify a new pad with `--calibrate`.
+  disarm/arm, button 1 estop) lives in the `AXES`/`BUTTONS` tables, which also
+  generate the on-screen legend. Verify a new pad with `--calibrate`.
 - robocontrol (sibling repo, vehicle side) slew-limits each channel per
   received message and has its own 500 ms watchdog. Do not add smoothing on
   the GCS: the send rate is part of the vehicle's rate limit, so changing
