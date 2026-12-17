@@ -71,15 +71,15 @@ gcs_gamepad.py GStreamer                         elp-camera.service
         ~~~ RF 165 @5825 MHz, link_domain "default" ~~~  stream_tx 0x00
                                                         local peer LISTENS 0.0.0.0:5602
 
-Audio (optional, currently mismatched)           Audio
---------------------------------------           -----
+Audio (optional)                                  Audio
+----------------                                  -----
 gcs expects :5601 Opus RTP pt=97                 wfb-audio-up.service (drone mic)
-gcs_gamepad --stream audio:5601:opus:audio         alsasrc -> opusenc -> rtpopuspay pt=96
-                                                     -> udpsink 127.0.0.1:5700
-wheeli-ng README ground receive:                   -> wfb-ng audio_up tx 0x40
-  udpsrc :5700 Opus RTP pt=96
-                                                   wfb-audio-down.service (drone speaker)
-                                                     wfb-ng audio_down rx 0xC0
+gcs_gamepad --stream audio:5601:opus:audio         alsasrc -> opusenc -> rtpopuspay pt=97
+  <- wfb-ng [gs_audio_up] stream_rx 0x40             -> udpsink 127.0.0.1:5700
+     local peer connects 127.0.0.1:5601            -> wfb-ng audio_up tx 0x40
+
+Ground mic feeder -> 127.0.0.1:5701              wfb-audio-down.service (drone speaker)
+  -> wfb-ng [gs_audio_down] stream_tx 0xC0         wfb-ng audio_down rx 0xC0
                                                      -> 127.0.0.1:5701 -> opusdec -> alsasink
 ```
 
@@ -247,10 +247,12 @@ python3 -c "import os, wfb_ng; print(os.path.dirname(wfb_ng.__file__))"
 # master.cfg sits in conf/master.cfg under that directory
 ```
 
-Save the corrected snippets from
-[Known configuration defects](#known-configuration-defects-in-this-system) to
-`/tmp/ref-drone.cfg` and `/tmp/ref-gs.cfg`, then compare only the keys that
-matter. Default keys inherited from `master.cfg` need not appear in your file.
+Save the complete reference profile for this host from the
+[corrected reference](#corrected-etcwifibroadcastcfg-reference) to
+`/tmp/ref-gs.cfg` (or `/tmp/ref-drone.cfg`), or copy it from
+`wheeli-ng/configs/wifibroadcast-<profile>.cfg`, then compare only the keys
+that matter. Default keys inherited from `master.cfg` need not appear in your
+file.
 
 ```bash
 # Show effective non-default settings
@@ -275,7 +277,7 @@ diff -u <(grep -vE '^\s*(#|$)' /tmp/ref-gs.cfg) <(grep -vE '^\s*(#|$)' /etc/wifi
 | Drone | `[drone_mavlink]` | `connect://127.0.0.1:14550` | sends control to `robocontrol` |
 | Drone | `[drone_audio_up]` | `listen://127.0.0.1:5700` | receives mic RTP from `wfb-audio-up.service` |
 | Drone | `[drone_audio_down]` | `connect://127.0.0.1:5701` | sends speaker RTP to `wfb-audio-down.service` |
-| GS | `[gs_audio_up]` | `connect://127.0.0.1:5601` (target convention) | sends received RTP to GCS audio decoder |
+| GS | `[gs_audio_up]` | `connect://127.0.0.1:5601` | sends received RTP to GCS audio decoder |
 | GS | `[gs_audio_down]` | `listen://127.0.0.1:5701` | receives ground mic RTP |
 
 **Finding.** Missing `video` or `mavlink` entries means D1. Wrong
@@ -302,7 +304,7 @@ sudo ss -ulnp | grep -E ':(14550|14560|5600|5601|5602|5700|5701)\b'
 | GS | 14550 | `wfb-server` (`python3`) listening for `gcs_gamepad.py` MAVLink |
 | GS | 5600 | `gcs_gamepad.py` (or GStreamer thread) as `udpsrc` for FPV video |
 | GS | 5601 | GStreamer audio `udpsrc` when `--stream audio:5601:opus:audio` is used |
-| GS | 5701 | `wfb-server` (current wheeli-ng config, ground mic uplink) |
+| GS | 5701 | `wfb-server` (`[gs_audio_down]` listen peer, ground mic uplink) |
 | Drone | 14550 | `robocontrol` bound to `0.0.0.0:14550` |
 | Drone | 14560 | no listener when `[drone_mavlink]` uses `connect://127.0.0.1:14550` |
 | Drone | 5602 | `wfb-server` listening for `elp-camera.service` video |
@@ -673,12 +675,15 @@ journalctl -xu wifibroadcast@drone -n 200 --no-pager | grep -iE 'channel|power|t
 ### Step 10. Check audio port and RTP payload convention
 
 **What to check.** Audio is optional and does not cause the video/control
-failure, but the current repositories disagree on port and payload type.
+failure, but port and RTP payload mismatches break it. The original repositories
+disagreed on both (defect D3); wheeli-ng branch `fix/wfb-reference-config`
+(F2) aligned them on port `5601` and RTP payload `97`.
 
 **Commands (drone and GS):**
 
 ```bash
 sudo ss -ulnp | grep -E ':(5601|5700|5701)\b'
+sudo tcpdump -c 10 -ni lo -vv udp port 5601
 sudo tcpdump -c 10 -ni lo -vv udp port 5700
 sudo tcpdump -c 10 -ni lo -vv udp port 5701
 systemctl status wfb-audio-up.service wfb-audio-down.service --no-pager
@@ -687,16 +692,16 @@ wfb-cli drone
 wfb-cli gs
 ```
 
-Decode the drone mic stream on the GS with the wheeli-ng convention:
+Decode the drone mic stream on the GS (port 5601, payload 97):
 
 ```bash
-gst-launch-1.0 -v udpsrc port=5700 \
-  caps="application/x-rtp,media=audio,payload=96,clock-rate=48000,encoding-name=OPUS" \
+gst-launch-1.0 -v udpsrc port=5601 \
+  caps="application/x-rtp,media=audio,payload=97,clock-rate=48000,encoding-name=OPUS" \
   ! rtpjitterbuffer latency=50 ! rtpopusdepay ! opusdec \
   ! audioconvert ! audioresample ! autoaudiosink
 ```
 
-**Expected if healthy after the planned alignment (F2).**
+**Expected if healthy.**
 
 - Drone `wfb-audio-up.service` sends Opus RTP payload 97 to
   `127.0.0.1:5700`; GS wfb-ng `[gs_audio_up]` forwards it to
@@ -707,14 +712,11 @@ gst-launch-1.0 -v udpsrc port=5700 \
 - `wfb-cli drone` shows `audio_up` TX and `audio_down` RX counters;
   `wfb-cli gs` shows `audio_up` RX and `audio_down` TX counters.
 
-**Current mismatch.** `wheeli-ng` units and README use `5700` on the ground
-and RTP payload 96, while `basetation/docs/design.md` section 5/10 and
-`gcs_gamepad.py` expect port `5601` and payload 97. A GCS run with
-`--stream audio:5601:opus:audio` listens on 5601 and rejects/misparses
-payload 96. Go to D3 and planned fix F2. (F2 has since landed in wheeli-ng
-on branch `fix/wfb-reference-config`: `rtpopuspay pt=97` and the GS profile
-delivers ground audio to `127.0.0.1:5601`. Verify your installed units match
-before relying on GCS audio.)
+**Finding.** If the drone sends to 5700 and `wfb-cli` shows audio TX but the GS
+has no listener on 5601, run `gcs_gamepad.py --stream audio:5601:opus:audio`
+or check that the GCS audio decoder is active. If installed wheeli-ng units
+still use payload 96 or the old GS receive port, reinstall them from branch
+`fix/wfb-reference-config` (F2). See D3.
 
 ### Step 11. Check motor/actuator hardware only after MAVLink is confirmed
 
@@ -762,14 +764,14 @@ the audio entries into `/etc/wifibroadcast.cfg` replaces the inherited
 audio may run, `systemd` reports active, `wfb-cli` shows no video, and control
 is dead.
 
-The `wheeli-ng/README.md` example is not truncated: its `[drone]` and `[gs]`
-blocks repeat the video, mavlink, and tunnel entries, so copying it verbatim
-is safe. The example does omit the low-level peer sections (`[drone_video]`,
-`[drone_mavlink]`, `[drone_tunnel]`, `[gs_video]`, `[gs_mavlink]`,
-`[gs_tunnel]`), but those are inherited from `master.cfg`, so the omission is
-harmless. It only becomes a problem if you redefine one of those sections and
-get its `peer` wrong (D2): inheritance is per key, so a redefined section
-must carry the full corrected settings.
+The `wheeli-ng` reference configs (`configs/wifibroadcast-drone.cfg` and
+`configs/wifibroadcast-gs.cfg`, F1) are not truncated: each repeats the video,
+mavlink, tunnel, and audio entries and carries every local peer section
+(`[drone_video]`, `[drone_mavlink]`, `[drone_tunnel]`, `[drone_audio_up]`,
+`[drone_audio_down]`, `[gs_video]`, `[gs_mavlink]`, `[gs_tunnel]`,
+`[gs_audio_up]`, `[gs_audio_down]`). Install them as complete files. If you
+redefine a section, inheritance is per key, so carry the full corrected
+settings (D2).
 
 The `streams` list must always repeat every stream the host needs, and every
 stream's local peer must be correct (D2).
@@ -794,18 +796,17 @@ D1 at the same time.
 
 ### D3. Audio port and RTP payload conflict
 
-- `wheeli-ng` units and README use drone local ports 5700 (mic uplink) and
-  5701 (speaker downlink) with `rtpopuspay pt=96`. The README's ground receive
-  example uses `udpsrc port=5700` and caps `payload=96`.
-- `basetation` (`gcs_gamepad.py` `CODECS["opus"]`, `docs/design.md` sections 5
-  and 10) expects Opus on UDP port 5601 with RTP payload type 97:
-  `--stream audio:5601:opus:audio`.
+Before F2, `wheeli-ng` units and README used drone-local ports 5700 (mic
+uplink) and 5701 (speaker downlink) and sent `rtpopuspay pt=96`, while the
+ground receive example used `udpsrc port=5700`. `basetation` (`gcs_gamepad.py`
+`CODECS["opus"]`, `docs/design.md` sections 5 and 10) expects Opus on UDP
+port 5601 with RTP payload type 97: `--stream audio:5601:opus:audio`.
 
-Target convention: keep basetation's `5601` / `pt=97` as the ground receive
-endpoint and update wheeli-ng accordingly (planned fix F2). Until F2 lands, do
-not expect GCS audio to work with the wheeli-ng units; audio failure does not
-affect video or control. (F2 has landed in wheeli-ng on branch
-`fix/wfb-reference-config`.)
+The mismatch is fixed in wheeli-ng on branch `fix/wfb-reference-config` (F2):
+both audio units use payload 97 and `configs/wifibroadcast-gs.cfg` delivers
+drone-mic audio to `127.0.0.1:5601` (`[gs_audio_up]`). If audio fails, verify
+the installed units and config match that branch. Audio failure does not
+affect video or control.
 
 ### D4. Deployment assumptions that hide these defects
 
@@ -818,19 +819,22 @@ affect video or control. (F2 has landed in wheeli-ng on branch
 - `gcs_gamepad.py` ran manually with no systemd unit; an example user-level
   unit now ships at `scripts/systemd/gcs-gamepad.service` in this repo. Its
   HUD can look alive while the sender fails to open or send to the GS peer.
-- `wheeli-ng` ships units for camera and audio only. Nothing validates that
+- `wheeli-ng` ships units for camera and audio only. The deployment script
+  `wheeli-ng/scripts/verify-deployment.sh --profile drone|gs` (F5) checks that
   the installed `/etc/wifibroadcast.cfg` contains all required streams, that
-  `wifi_channel` / `link_domain` match, or that the installed keypair matches.
+  the required listeners exist, that `wifi_channel` / `link_domain` match, and
+  that the installed keypair matches, but it is a manual pre-flight step, not
+  a startup gate.
 - All components report "running" independently because wfb-server does not
   fail when a stream is dropped from the list or when a peer points at an
   unused port.
 
 ## Corrected `/etc/wifibroadcast.cfg` reference
 
-Adopt these complete files on both hosts. The audio entries reflect the target
-convention from F2; if you only want to restore video and control now, keep
-the video/mavlink/tunnel entries and omit the audio entries until the
-wheeli-ng units are updated to payload 97.
+Adopt these complete files on both hosts. The audio entries reflect the F2
+convention implemented in the wheeli-ng branch; if you are not running the
+audio units yet, keep the video/mavlink/tunnel entries and omit the audio
+entries (audio failure does not affect video or control).
 
 ### Drone `/etc/wifibroadcast.cfg`
 
@@ -987,9 +991,9 @@ keypair SHA-256 hashes at generation; install `drone.key` on the drone and
 
 - Video source: verify `elp-camera.service`, `/dev/video0`, and the decode
   smoke test in Step 6.
-- Audio: update wheeli-ng audio to port 5601 on the GS receive side and RTP
-  payload 97 on both audio paths to match basetation (planned F2). Use
-  `python3 gcs_gamepad.py --stream audio:5601:opus:audio`.
+- Audio: the F2 alignment is in wheeli-ng (`fix/wfb-reference-config`);
+  ensure the installed units send/expect RTP payload 97 and the GS config
+  delivers to 5601. Use `python3 gcs_gamepad.py --stream audio:5601:opus:audio`.
 
 ### Fix 5. Improve RF margin
 
@@ -1034,8 +1038,8 @@ shows `0x40`, check external BEC power, and verify channel mapping in
   records. Replacing one key file alone breaks all streams.
 - Keep `wifi_channel` and `link_domain` in one shared place and check them in
   the drift test.
-- Document the basestation audio port/payload convention (`5601`, `pt=97`) in
-  `wheeli-ng` and align the units before enabling GCS audio.
+- Keep the basestation audio port/payload convention (`5601`, `pt=97`)
+  documented and tested against `wheeli-ng` (F2).
 - Add a pre-flight check to the GCS: gamepad detected, `wfb-cli` video RX rate
   nonzero, `MAVLinkSender` link state up, and optionally a loopback probe that
   confirms the GS wfb-ng 14550 listener exists.
@@ -1048,7 +1052,7 @@ shows `0x40`, check external BEC power, and verify channel mapping in
 
 ## Planned repository fixes
 
-Status after the F1-F4 work lands:
+Status after the F1-F5 work lands:
 
 - **F1 (wheeli-ng) — done** (branch `fix/wfb-reference-config`): complete
   reference profiles ship at `configs/wifibroadcast-drone.cfg` and
@@ -1062,10 +1066,11 @@ Status after the F1-F4 work lands:
   `scripts/systemd/robocontrol.service` with `WorkingDirectory`, `RUST_LOG`,
   restart policy, and I2C group access; README install steps and the required
   drone peer `connect://127.0.0.1:14550`.
-- **F4 (basetation) — done**: `scripts/systemd/gcs-gamepad.service` (a
-  user-level unit; the GCS needs the operator's graphical session for the FPV
-  window), the radio-port/peer contract recorded in `docs/design.md` section
-  10, and cross-links between `README.md`, `docs/design.md`, and this guide.
+- **F4 (basetation) — done** (branch `docs/link-troubleshooting`):
+  `scripts/systemd/gcs-gamepad.service` (a user-level unit; the GCS needs the
+  operator's graphical session for the FPV window), the radio-port/peer
+  contract recorded in `docs/design.md` section 10, and cross-links between
+  `README.md`, `docs/design.md`, and this guide.
 - **F5 (all three repos) — done** (wheeli-ng branch
   `fix/wfb-reference-config`): `wheeli-ng/scripts/verify-deployment.sh`
   (`--profile drone|gs`, read-only) checks the stream inventory (D1), the

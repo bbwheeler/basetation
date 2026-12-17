@@ -90,7 +90,8 @@ the sender reads a snapshot, the HUD reads a snapshot. The HUD redraws at
 
 Integration points with WFB-NG are two UDP sockets and nothing else:
 
-- Control out: `udpout:127.0.0.1:14550` (pymavlink sends, `wfb_tx` injects).
+- Control out: `udpout:127.0.0.1:14550` (pymavlink sends; the GS wfb-ng
+  `[gs_mavlink]` proxy listens there and its `wfb_tx` child transmits).
   `udp:` would bind a listener that WFB-NG never writes to, so the `udpout:`
   form is mandatory.
 - Video in: `udpsrc port=5600` on all interfaces, H264 RTP payload 96, as
@@ -836,8 +837,9 @@ For step-by-step diagnosis of this link (stream inventory, peers, channels,
 keys), use the operational runbook `docs/troubleshooting.md`.
 
 Both directions cross WFB-NG, which presents them as plain local UDP sockets.
-The GCS therefore has no WFB-NG dependency: `wfb_tx` and `wfb_rx` are started
-separately and the GCS only sees `127.0.0.1`.
+The GCS therefore has no WFB-NG dependency: the GS profile (`wifibroadcast@gs`,
+running `wfb-server` with its `wfb_tx`/`wfb_rx` children) binds or connects
+the local endpoints, and the GCS only sees `127.0.0.1`.
 
 Required GStreamer packages: `gstreamer1.0-plugins-base` (udpsrc,
 videoconvert, videoscale, textoverlay via Pango, audioconvert, audioresample,

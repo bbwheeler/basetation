@@ -8,7 +8,12 @@
 # needs the operator's graphical session (DISPLAY / XAUTHORITY or Wayland),
 # and `--stream audio:...:audio` plays through the session's audio server.
 # A root system unit has none of that, so the honest deployment is a
-# user-level unit that inherits the login session environment.
+# user-level unit in the operator's systemd user manager. The user manager
+# does not inherit arbitrary shell exports: DISPLAY and XAUTHORITY must be in
+# its environment (a desktop login normally imports them via the session; if
+# not, run `systemctl --user import-environment DISPLAY XAUTHORITY`, or
+# uncomment Environment=DISPLAY/XAUTHORITY under [Service]). Switch the unit
+# to graphical-session.target if you only want it in graphical logins.
 #
 # A headless control-only variant is possible (see the commented system-unit
 # block at the bottom), but pygame's joystick detection under a dummy SDL
@@ -21,7 +26,9 @@
 #      packages listed in README.md. The service user must be able to read
 #      the gamepad's evdev node (/dev/input/event*); a desktop login user
 #      normally has this via logind seat ACLs, otherwise add the user to the
-#      `input` group or install a udev rule.
+#      `input` group or install a udev rule. The session also needs audio
+#      output (add the user to the `audio` group if the session does not
+#      already provide it).
 #   2. Adjust the paths below (WorkingDirectory and ExecStart) to your
 #      checkout, then install:
 #        mkdir -p ~/.config/systemd/user
@@ -51,8 +58,7 @@
 [Unit]
 Description=Basestation GCS: gamepad MAVLink RC override + FPV window
 Documentation=https://git.wheeli.ca/brian/basetation
-# Starts with the user login session; switch to graphical-session.target if
-# you only want the GCS in graphical logins.
+# Starts with the user login session; see the display-environment note above.
 After=default.target
 
 [Service]
@@ -68,6 +74,9 @@ WorkingDirectory=%h/workspace/basetation
 #   --stream audio:5601:opus:audio      play the drone mic (needs the
 #                                        wheeli-ng F2 audio alignment)
 #   --bench                              bench only: arms at startup
+# If the user manager lacks the display environment, uncomment these:
+#Environment=DISPLAY=:0
+#Environment=XAUTHORITY=%h/.Xauthority
 ExecStart=/usr/bin/env python3 %h/workspace/basetation/gcs_gamepad.py
 # The script handles SIGTERM: it sends neutral, stops the sender and the
 # video pipelines, then exits 0 (shutdown() in gcs_gamepad.py). Keep the

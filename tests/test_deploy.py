@@ -28,6 +28,7 @@ class TestGcsGamepadUnit(unittest.TestCase):
 
     def test_execstart_runs_the_gcs_script_with_python3(self):
         self.assertRegex(self.text, r"(?m)^ExecStart=.*python3\s+\S*gcs_gamepad\.py")
+        self.assertTrue(self.text.endswith("\n"), "unit file should end with a newline")
 
     def test_restart_policy(self):
         self.assertIn("Restart=on-failure", self.text)
