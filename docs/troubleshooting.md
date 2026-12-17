@@ -16,6 +16,8 @@ In-repo references these steps rely on:
 
 - `basetation/docs/design.md` section 10 (network reference table) and section 6 (robocontrol contract).
 - `wheeli-ng/README.md` (camera, audio, example `/etc/wifibroadcast.cfg`).
+- `wheeli-ng/configs/wifibroadcast-drone.cfg` and `wheeli-ng/configs/wifibroadcast-gs.cfg`
+  (complete reference profiles, branch `fix/wfb-reference-config`; F1).
 - `wheeli-ng/research/wfb-ng-udp-audio-streams.md` (wfb-ng 26.11 process model, `streams` replacement rule, peer semantics).
 - `robocontrol/README.md` and `robocontrol/config.toml`.
 
@@ -379,8 +381,9 @@ python3 /home/brian/workspace/basetation/gcs_gamepad.py --bench --no-video
 - `wfb-cli gs` shows the `mavlink` stream with a nonzero TX rate (roughly 65
   frames/s plus overhead) when the gamepad is connected. The HUD reports link
   state up, not down.
-- `journalctl` for a `gcs_gamepad` unit (only if you added one; by default it
-  runs from a shell — see D4) shows no connection retry errors, and the
+- `journalctl` for the `gcs_gamepad` unit (example:
+  `scripts/systemd/gcs-gamepad.service`; it runs from a shell until you
+  install that user unit — see D4) shows no connection retry errors, and the
   script's own stderr stays free of `MAVLink connect ... failed ... retrying`
   messages.
 
@@ -702,7 +705,10 @@ gst-launch-1.0 -v udpsrc port=5700 \
 and RTP payload 96, while `basetation/docs/design.md` section 5/10 and
 `gcs_gamepad.py` expect port `5601` and payload 97. A GCS run with
 `--stream audio:5601:opus:audio` listens on 5601 and rejects/misparses
-payload 96. Go to D3 and planned fix F2.
+payload 96. Go to D3 and planned fix F2. (F2 has since landed in wheeli-ng
+on branch `fix/wfb-reference-config`: `rtpopuspay pt=97` and the GS profile
+delivers ground audio to `127.0.0.1:5601`. Verify your installed units match
+before relying on GCS audio.)
 
 ### Step 11. Check motor/actuator hardware only after MAVLink is confirmed
 
@@ -792,16 +798,20 @@ D1 at the same time.
 Target convention: keep basetation's `5601` / `pt=97` as the ground receive
 endpoint and update wheeli-ng accordingly (planned fix F2). Until F2 lands, do
 not expect GCS audio to work with the wheeli-ng units; audio failure does not
-affect video or control.
+affect video or control. (F2 has landed in wheeli-ng on branch
+`fix/wfb-reference-config`.)
 
 ### D4. Deployment assumptions that hide these defects
 
-- `robocontrol` ships no systemd unit. An operator starting it by hand from a
-  shell may not have it running after reboot or from the right working
-  directory; `systemctl` cannot show it as failed. `config.toml` is resolved
-  relative to the process working directory.
-- `gcs_gamepad.py` runs manually with no systemd unit. Its HUD can look alive
-  while the sender fails to open or send to the GS peer.
+- `robocontrol` shipped no systemd unit; an example now exists at
+  `robocontrol/scripts/systemd/robocontrol.service` (branch
+  `fix/robocontrol-deploy-unit`). An operator starting it by hand from a
+  shell may still not have it running after reboot or from the right working
+  directory; `config.toml` is resolved relative to the process working
+  directory.
+- `gcs_gamepad.py` ran manually with no systemd unit; an example user-level
+  unit now ships at `scripts/systemd/gcs-gamepad.service` in this repo. Its
+  HUD can look alive while the sender fails to open or send to the GS peer.
 - `wheeli-ng` ships units for camera and audio only. Nothing validates that
   the installed `/etc/wifibroadcast.cfg` contains all required streams, that
   `wifi_channel` / `link_domain` match, or that the installed keypair matches.
@@ -990,6 +1000,10 @@ shows `0x40`, check external BEC power, and verify channel mapping in
 ## Preventive recommendations
 
 - Add systemd units for `robocontrol.service` and `gcs_gamepad.service`.
+  Example units now exist for both: `robocontrol/scripts/systemd/robocontrol.service`
+  and `basetation/scripts/systemd/gcs-gamepad.service` (the latter is a
+  user-level unit: the GCS needs the operator's graphical session for the FPV
+  window and audio).
   `robocontrol` needs `WorkingDirectory` pointing at its `config.toml`,
   `RUST_LOG=info`, `Restart=on-failure`, and access to `/dev/i2c-1` (supplementary
   `i2c` group). `gcs_gamepad` needs the display/audio environment
@@ -1020,26 +1034,24 @@ shows `0x40`, check external BEC power, and verify channel mapping in
 
 ## Planned repository fixes
 
-These items will be implemented after this guide is reviewed.
+Status after the F1-F4 work lands:
 
-- **F1 (wheeli-ng).** Add complete reference `/etc/wifibroadcast.cfg` files
-  for both drone and GS (e.g. `config/wifibroadcast-drone.cfg` and
-  `config/wifibroadcast-gs.cfg`) with video, mavlink, tunnel, and audio
-  entries plus all peer sections. Update `README.md` to point at them and link
-  the full files from the audio-focused inline example.
-- **F2 (wheeli-ng).** Reconcile audio with the basestation convention: GS
-  receive audio delivered at `127.0.0.1:5601` with RTP payload 97. Update the
-  `[gs_audio_up]` peer, the ground receive example and RTP caps, the
-  `rtpopuspay` payload type in `wfb-audio-up.service` and the receive caps in
-  `wfb-audio-down.service`, the installer checks, and the README audio table.
-- **F3 (robocontrol).** Add a systemd unit example (e.g.
-  `scripts/systemd/robocontrol.service`) with `WorkingDirectory`, `RUST_LOG`,
-  restart policy, and I2C group access. Update `README.md` to document its
-  install and correct the WFB-NG section to state the required drone peer
-  `connect://127.0.0.1:14550` (robocontrol listens on 14550).
-- **F4 (basetation).** Add a `gcs_gamepad` systemd unit example, cross-link
-  `docs/design.md` and `README.md` to `docs/troubleshooting.md`, and record the
-  WFB-NG radio-port and peer contract in the network reference table.
+- **F1 (wheeli-ng) — done** (branch `fix/wfb-reference-config`): complete
+  reference profiles ship at `configs/wifibroadcast-drone.cfg` and
+  `configs/wifibroadcast-gs.cfg` (note: `configs/`, not `config/` as first
+  planned) with video, mavlink, tunnel, and audio entries plus all peer
+  sections.
+- **F2 (wheeli-ng) — done** (branch `fix/wfb-reference-config`): audio
+  reconciled to the basestation convention, GS receive at `127.0.0.1:5601`
+  with RTP payload 97 on both audio paths.
+- **F3 (robocontrol) — done** (branch `fix/robocontrol-deploy-unit`):
+  `scripts/systemd/robocontrol.service` with `WorkingDirectory`, `RUST_LOG`,
+  restart policy, and I2C group access; README install steps and the required
+  drone peer `connect://127.0.0.1:14550`.
+- **F4 (basetation) — done**: `scripts/systemd/gcs-gamepad.service` (a
+  user-level unit; the GCS needs the operator's graphical session for the FPV
+  window), the radio-port/peer contract recorded in `docs/design.md` section
+  10, and cross-links between `README.md`, `docs/design.md`, and this guide.
 - **F5 (all three repos).** Add a shared deployment verification section or
   script that checks the stream inventory, required local listeners, config
   drift against the reference files, channel/link_domain equality, and keypair

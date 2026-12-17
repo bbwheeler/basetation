@@ -82,6 +82,9 @@ they look inverted or offset.
 
 ## WFB-NG expectations
 
+For step-by-step diagnosis when the link is down, see
+[docs/troubleshooting.md](docs/troubleshooting.md).
+
 | Purpose | Address | Format |
 |---------|---------|--------|
 | Control out | `udpout:127.0.0.1:14550` | MAVLink v2 |
