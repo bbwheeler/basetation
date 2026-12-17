@@ -19,6 +19,13 @@ In-repo references these steps rely on:
 - `wheeli-ng/research/wfb-ng-udp-audio-streams.md` (wfb-ng 26.11 process model, `streams` replacement rule, peer semantics).
 - `robocontrol/README.md` and `robocontrol/config.toml`.
 
+Verification note: claims about the three repos were checked against those
+repos. Claims about upstream wfb-ng 26.11 internals (`master.cfg` defaults,
+`wfb_keygen`, key file layout, driver names, the `wifibroadcast@` template
+unit, the `Unable to decrypt session key` message) were checked against the
+upstream `svpcom/wfb-ng` sources and wiki where possible. Statements marked
+"(unverified)" could not be confirmed from any available source.
+
 ## Symptoms
 
 Current observed state:
@@ -207,7 +214,7 @@ arguments:
 
 **Finding.** If video or mavlink rows are absent, the `streams` list was
 replaced or truncated. Go to [Step 2](#step-2-inspect-the-effective-config-and-compare-with-the-reference)
-and [Defect D1](#d1-streams-list-replacement-and-omitted-peer-sections). If
+and [Defect D1](#d1-streams-list-replacement-drops-videomavlink). If
 the audio rows are absent, go to [Step 10](#step-10-check-audio-port-and-rtp-payload-convention)
 if audio matters, but continue the video/control diagnosis first.
 
@@ -372,7 +379,10 @@ python3 /home/brian/workspace/basetation/gcs_gamepad.py --bench --no-video
 - `wfb-cli gs` shows the `mavlink` stream with a nonzero TX rate (roughly 65
   frames/s plus overhead) when the gamepad is connected. The HUD reports link
   state up, not down.
-- `journalctl` for gcs_gamepad is not printing connection retry errors.
+- `journalctl` for a `gcs_gamepad` unit (only if you added one; by default it
+  runs from a shell — see D4) shows no connection retry errors, and the
+  script's own stderr stays free of `MAVLink connect ... failed ... retrying`
+  messages.
 
 **Finding.**
 
@@ -536,7 +546,9 @@ ethtool -i <wlan-interface>
 ```
 
 Replace `<wlan-interface>` with the actual monitor interface from `iw dev`.
-If `WFB_NICS` is not set, wfb-ng auto-detects the compatible adapter.
+If `WFB_NICS` is not set, wfb-ng is expected to auto-detect the compatible
+adapter (unverified upstream behavior; confirm with `iw dev` and the
+`wifibroadcast@` journal that the interface ended up in monitor mode).
 
 **Expected if healthy.**
 
@@ -602,8 +614,10 @@ journalctl -xu wifibroadcast@gs -n 200 --no-pager | grep -iE 'decrypt|encrypt|ke
   The installed binary on wfb-ng is named `wfb_keygen` (underscore).
 
 **Finding.** Mismatched keys drop every encrypted stream while all services
-remain active. Replace both keys together and restart both ends. Key errors
-also mention `Encryption error` or `Failed to decrypt` in the wfb-ng journal.
+remain active. Replace both keys together and restart both ends. A key mismatch
+makes the receiver log `Unable to decrypt session key` in the wfb-ng journal
+(upstream wfb-ng `src/rx.cpp`; verified against the upstream wiki Encryption
+page, not from these repos).
 
 ### Step 9. Radio range, interference, and jamming sanity test
 
@@ -727,20 +741,26 @@ These defects explain why every service can be active while both video and
 control are dead. Fix them in order; D1 and D2 are the most likely causes of
 the current outage.
 
-### D1. `streams` list replacement and omitted peer sections
+### D1. `streams` list replacement drops video/mavlink
 
-`wheeli-ng/README.md` explains that the `streams` list is replaced as a whole
-(an INI key, not a merge), but its example only shows the audio-focused
-sections and omits the `[drone_video]`, `[drone_mavlink]`, `[drone_tunnel]`,
-`[gs_video]`, `[gs_mavlink]`, and `[gs_tunnel]` peer sections. An operator who
-adds only the audio entries to `/etc/wifibroadcast.cfg` replaces the inherited
-`streams` list from `master.cfg` with a list containing no video or mavlink
-entry. Result: audio may run, `systemd` reports active, `wfb-cli` shows no
-video, and control is dead.
+The `streams` key of a top-level profile replaces the whole list inherited
+from `master.cfg` (an INI key, not a merge). An operator who hand-writes only
+the audio entries into `/etc/wifibroadcast.cfg` replaces the inherited
+`streams` list with one containing no video, mavlink, or tunnel entry. Result:
+audio may run, `systemd` reports active, `wfb-cli` shows no video, and control
+is dead.
 
-The `streams` list must always repeat every stream the host needs, and the
-matching low-level peer profile section must exist for each stream's local
-peer.
+The `wheeli-ng/README.md` example is not truncated: its `[drone]` and `[gs]`
+blocks repeat the video, mavlink, and tunnel entries, so copying it verbatim
+is safe. The example does omit the low-level peer sections (`[drone_video]`,
+`[drone_mavlink]`, `[drone_tunnel]`, `[gs_video]`, `[gs_mavlink]`,
+`[gs_tunnel]`), but those are inherited from `master.cfg`, so the omission is
+harmless. It only becomes a problem if you redefine one of those sections and
+get its `peer` wrong (D2): inheritance is per key, so a redefined section
+must carry the full corrected settings.
+
+The `streams` list must always repeat every stream the host needs, and every
+stream's local peer must be correct (D2).
 
 ### D2. MAVLink peer mismatch (14550 vs 14560, GS listen vs connect)
 
@@ -923,7 +943,7 @@ Each troubleshooting step maps to a concrete fix below.
 | 7 | Channel / link_domain mismatch | Fix 3 (align radio config, restart both) |
 | 8 | Keypair mismatch | Fix 3 (install matching keypair, restart both) |
 | 9 | TX increments, RX zero at short range | Fix 3 (radio/key/channel); Fix 5 (RF/range/power tuning) |
-| 10 | Audio port/payload mismatch | Fix 4b (align audio to 5601/pt=97, F2) |
+| 10 | Audio port/payload mismatch | Fix 4 (align audio to 5601/pt=97, F2) |
 | 11 | MAVLink arrives, no movement | Fix 6 (watchdog, PCA9685, power, wiring) |
 
 ### Fix 1. Restore the complete `streams` list and peer sections
@@ -1005,13 +1025,13 @@ These items will be implemented after this guide is reviewed.
 - **F1 (wheeli-ng).** Add complete reference `/etc/wifibroadcast.cfg` files
   for both drone and GS (e.g. `config/wifibroadcast-drone.cfg` and
   `config/wifibroadcast-gs.cfg`) with video, mavlink, tunnel, and audio
-  entries plus all peer sections. Update `README.md` to point at them and show
-  the full files instead of partial audio snippets.
+  entries plus all peer sections. Update `README.md` to point at them and link
+  the full files from the audio-focused inline example.
 - **F2 (wheeli-ng).** Reconcile audio with the basestation convention: GS
-  downlink audio delivered at `127.0.0.1:5601` with RTP payload 97. Update
+  receive audio delivered at `127.0.0.1:5601` with RTP payload 97. Update the
   `[gs_audio_up]` peer, the ground receive example and RTP caps, the
-  `wfb-audio-up.service` and `wfb-audio-down.service` `rtpopuspay` payload
-  types, the installer checks, and the README audio table.
+  `rtpopuspay` payload type in `wfb-audio-up.service` and the receive caps in
+  `wfb-audio-down.service`, the installer checks, and the README audio table.
 - **F3 (robocontrol).** Add a systemd unit example (e.g.
   `scripts/systemd/robocontrol.service`) with `WorkingDirectory`, `RUST_LOG`,
   restart policy, and I2C group access. Update `README.md` to document its
