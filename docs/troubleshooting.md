@@ -222,6 +222,12 @@ if audio matters, but continue the video/control diagnosis first.
 
 ### Step 2. Inspect the effective config and compare with the reference
 
+This comparison is automated by `wheeli-ng/scripts/verify-deployment.sh
+--profile drone|gs`: its stream-inventory check catches a replaced `streams`
+list (D1) and its drift check compares `/etc/wifibroadcast.cfg` semantically
+against the reference config (`--report-diff` for the byte diff). The manual
+commands below show the same inspection.
+
 **What to check.** The contents of `/etc/wifibroadcast.cfg` on both hosts:
 the full `streams` list, every `peer` section, `wifi_channel`, `link_domain`,
 `stats_port`, and `api_port`. The config is INI; later files override keys.
@@ -1010,9 +1016,17 @@ shows `0x40`, check external BEC power, and verify channel mapping in
   (`DISPLAY`, `XAUTHORITY`, user in `video`, `input`, and `audio` groups),
   `Restart=on-failure`, and `After=wifibroadcast@gs.service`.
 - Keep the canonical drone and GS `/etc/wifibroadcast.cfg` files in a repo
-  (planned F1) and deploy them with a script or config management instead of
-  hand edits. A config drift check that compares `/etc/wifibroadcast.cfg`
-  against the repo copy catches accidental `streams` replacement.
+  (they live at `wheeli-ng/configs/wifibroadcast-drone.cfg` and
+  `wheeli-ng/configs/wifibroadcast-gs.cfg`, F1) and deploy them with a script
+  or config management instead of hand edits. A config drift check that
+  compares `/etc/wifibroadcast.cfg` against the repo copy catches accidental
+  `streams` replacement.
+- One-command drift check: `wheeli-ng/scripts/verify-deployment.sh
+  --profile drone|gs` runs the pre-flight battery on a deployed host — stream
+  inventory (D1), required listeners (Step 3), semantic config drift against
+  the reference files (Step 2), `wifi_channel`/`link_domain` (Step 7), and
+  keypair hashes with `--known-keys` (Step 8). Run it after every deploy and
+  before flight; it is read-only and exits nonzero on any failure.
 - Add a startup health check that asserts `wfb-cli` shows the expected stream
   names and `ss` shows the expected listeners on 14550, 5600, 5602, and audio
   ports.
@@ -1052,7 +1066,11 @@ Status after the F1-F4 work lands:
   user-level unit; the GCS needs the operator's graphical session for the FPV
   window), the radio-port/peer contract recorded in `docs/design.md` section
   10, and cross-links between `README.md`, `docs/design.md`, and this guide.
-- **F5 (all three repos).** Add a shared deployment verification section or
-  script that checks the stream inventory, required local listeners, config
-  drift against the reference files, channel/link_domain equality, and keypair
-  hashes before flight.
+- **F5 (all three repos) — done** (wheeli-ng branch
+  `fix/wfb-reference-config`): `wheeli-ng/scripts/verify-deployment.sh`
+  (`--profile drone|gs`, read-only) checks the stream inventory (D1), the
+  required local UDP listeners, semantic drift of `/etc/wifibroadcast.cfg`
+  against the F1 reference configs (`--report-diff` for the byte diff),
+  `wifi_channel`/`link_domain` equality, and keypair hashes (`--known-keys`
+  enables the Step 8 comparison). Failure messages cite this guide's defects
+  and steps; exit is nonzero on any failure.
