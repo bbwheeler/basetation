@@ -48,8 +48,9 @@ python3 gcs_gamepad.py --record ./rec   # also write ./rec/<timestamp>.mkv
 python3 gcs_gamepad.py --host 10.0.0.7 --port 14550
 ```
 
-Defaults connect to `udpout:127.0.0.1:14550`, which is where `wfb_tx` listens
-on the ground station.
+Defaults send control to `udpout:127.0.0.1:14550`, the local port the GS
+wfb-ng `[gs_mavlink]` peer binds (`listen://0.0.0.0:14550`) for
+`wifibroadcast@gs`.
 
 `--fullscreen` builds the pipeline with `xvimagesink fullscreen=true`.
 `autovideosink` is a bin and does not expose the property, so the flag is
@@ -59,6 +60,9 @@ takes over; use a kiosk window-manager rule for the video window instead.
 
 The feed keeps its aspect ratio: 1280x720 and 1920x1080 inputs both fill the
 panel width and leave bars at the top and bottom.
+
+An example user-level systemd unit is in `scripts/systemd/gcs-gamepad.service`;
+see `docs/troubleshooting.md` D4 and its install notes.
 
 ## Controls
 
@@ -82,6 +86,9 @@ they look inverted or offset.
 
 ## WFB-NG expectations
 
+For step-by-step diagnosis when the link is down, see
+[docs/troubleshooting.md](docs/troubleshooting.md).
+
 | Purpose | Address | Format |
 |---------|---------|--------|
 | Control out | `udpout:127.0.0.1:14550` | MAVLink v2 |
@@ -89,9 +96,10 @@ they look inverted or offset.
 | Audio in (optional) | `udp:0.0.0.0:5601` | Opus RTP, payload 97 |
 | Second camera (optional) | `udp:0.0.0.0:5602` | H264 RTP, payload 96 |
 
-Start `wfb_tx` and `wfb_rx` yourself; the app only sees local UDP sockets and
-does not care how the link is configured. `udpout:` matters: `udp:` would bind
-a listener that WFB-NG never writes to.
+Run the GS wfb-ng profile (`wifibroadcast@gs`, which starts `wfb-server` and
+its `wfb_tx`/`wfb_rx` children); the app only sees local UDP sockets and does
+not care how the link is configured. `udpout:` matters: `udp:` would bind a
+listener that WFB-NG never writes to.
 
 Extra streams need one flag, no code change:
 

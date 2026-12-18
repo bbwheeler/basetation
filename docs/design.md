@@ -90,7 +90,8 @@ the sender reads a snapshot, the HUD reads a snapshot. The HUD redraws at
 
 Integration points with WFB-NG are two UDP sockets and nothing else:
 
-- Control out: `udpout:127.0.0.1:14550` (pymavlink sends, `wfb_tx` injects).
+- Control out: `udpout:127.0.0.1:14550` (pymavlink sends; the GS wfb-ng
+  `[gs_mavlink]` proxy listens there and its `wfb_tx` child transmits).
   `udp:` would bind a listener that WFB-NG never writes to, so the `udpout:`
   form is mandatory.
 - Video in: `udpsrc port=5600` on all interfaces, H264 RTP payload 96, as
@@ -803,6 +804,8 @@ Expected: audio is a flag, not a code change.
 
 ## 10. Network reference
 
+Local sockets the GCS app itself sees:
+
 | Purpose | Direction | Address | Notes |
 |---------|-----------|---------|-------|
 | MAVLink control | GCS → vehicle | `udpout:127.0.0.1:14550` | must be `udpout:` |
@@ -810,9 +813,33 @@ Expected: audio is a flag, not a code change.
 | Audio (optional) | vehicle → GCS | `udp:0.0.0.0:5601` | Opus RTP, payload 97 |
 | Second camera (optional) | vehicle → GCS | `udp:0.0.0.0:5602` | H264 RTP, payload 96 |
 
+### Radio-port and peer contract (WFB-NG)
+
+The definitive radio-port and local-peer contract for the link. Radio-port
+assignments and peer values are taken from the wheeli-ng reference configs
+`configs/wifibroadcast-drone.cfg` and `configs/wifibroadcast-gs.cfg`
+(branch `fix/wfb-reference-config`); downlink streams use 0..127, uplink
+streams 128..255.
+
+| Stream | Direction | Radio port | GS local peer (`[gs_*]`) | Rover local peer (`[drone_*]`) | Payload |
+|--------|-----------|------------|--------------------------|--------------------------------|---------|
+| video | rover → GCS | `0x00` | `connect://127.0.0.1:5600` (delivers to `gcs_gamepad.py` `udpsrc :5600`) | `listen://0.0.0.0:5602` (from `elp-camera.service`) | H264 RTP pt=96 |
+| mavlink (one two-way stream) | rover → GCS telemetry / GCS → rover control | `0x10` down / `0x90` up | `listen://0.0.0.0:14550` (must bind the port `gcs_gamepad.py` sends to; upstream default is `connect://` — defect D2) | `connect://127.0.0.1:14550` (delivers to `robocontrol`) | MAVLink v2 |
+| tunnel | both | `0x20` down / `0xa0` up | `gs-wfb`, `10.5.0.1/24` | `drone-wfb`, `10.5.0.2/24` | IP |
+| audio_up (drone mic) | rover → GCS | `0x40` | `connect://127.0.0.1:5601` (delivers to the basestation audio decoder) | `listen://127.0.0.1:5700` (from `wfb-audio-up.service`) | Opus RTP pt=97 |
+| audio_down (ground mic) | GCS → rover | `0xC0` | `listen://127.0.0.1:5701` (ground mic sender feeds this) | `connect://127.0.0.1:5701` (to `wfb-audio-down.service`) | Opus RTP pt=97 |
+
+`wfb-cli` stats/API ports: drone 8002/8102, GS 8003/8103. The two MAVLink
+radio ports belong to one two-way `mavlink` stream entry on each side
+(`stream_rx: 0x10, stream_tx: 0x90` on the GS, the mirror on the rover).
+
+For step-by-step diagnosis of this link (stream inventory, peers, channels,
+keys), use the operational runbook `docs/troubleshooting.md`.
+
 Both directions cross WFB-NG, which presents them as plain local UDP sockets.
-The GCS therefore has no WFB-NG dependency: `wfb_tx` and `wfb_rx` are started
-separately and the GCS only sees `127.0.0.1`.
+The GCS therefore has no WFB-NG dependency: the GS profile (`wifibroadcast@gs`,
+running `wfb-server` with its `wfb_tx`/`wfb_rx` children) binds or connects
+the local endpoints, and the GCS only sees `127.0.0.1`.
 
 Required GStreamer packages: `gstreamer1.0-plugins-base` (udpsrc,
 videoconvert, videoscale, textoverlay via Pango, audioconvert, audioresample,

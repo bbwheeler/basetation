@@ -1,0 +1,115 @@
+# gcs-gamepad.service — example systemd unit for the basestation GCS.
+#
+# WHY THIS IS A *USER* UNIT (install under ~/.config/systemd/user/)
+# ------------------------------------------------------------------
+# gcs_gamepad.py's main() unconditionally requires pygame and pymavlink and
+# calls pygame.init(), which initializes the SDL video subsystem; it also
+# exits when no gamepad is present — even with --no-video. The FPV window
+# needs the operator's graphical session (DISPLAY / XAUTHORITY or Wayland),
+# and `--stream audio:...:audio` plays through the session's audio server.
+# A root system unit has none of that, so the honest deployment is a
+# user-level unit in the operator's systemd user manager. The user manager
+# does not inherit arbitrary shell exports: DISPLAY and XAUTHORITY must be in
+# its environment (a desktop login normally imports them via the session; if
+# not, run `systemctl --user import-environment DISPLAY XAUTHORITY`, or
+# uncomment Environment=DISPLAY/XAUTHORITY under [Service]). Switch the unit
+# to graphical-session.target if you only want it in graphical logins.
+#
+# A headless control-only variant is possible (see the commented system-unit
+# block at the bottom), but pygame's joystick detection under a dummy SDL
+# video driver is SDL-version dependent and untested here; bench-test it
+# before trusting it with a live vehicle.
+#
+# INSTALL
+# -------
+#   1. Dependencies: pip install --user pymavlink pygame, plus the GStreamer
+#      packages listed in README.md. The service user must be able to read
+#      the gamepad's evdev node (/dev/input/event*); a desktop login user
+#      normally has this via logind seat ACLs, otherwise add the user to the
+#      `input` group or install a udev rule. The session also needs audio
+#      output (add the user to the `audio` group if the session does not
+#      already provide it).
+#   2. Adjust the paths below (WorkingDirectory and ExecStart) to your
+#      checkout, then install:
+#        mkdir -p ~/.config/systemd/user
+#        install -m 644 scripts/systemd/gcs-gamepad.service \
+#            ~/.config/systemd/user/
+#   3. Enable and start:
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now gcs-gamepad.service
+#   4. Watch:
+#        journalctl --user -u gcs-gamepad.service -f
+#
+# WFB-NG CONTRACT (docs/design.md section 10, docs/troubleshooting.md D2)
+# ------------------------------------------------------------------------
+# The script sends MAVLink v2 RC_CHANNELS_OVERRIDE at 64 Hz to
+# udpout:127.0.0.1:14550 by default (override with --host/--port). The
+# ground-station wfb-ng profile MUST bind that port for control to reach the
+# rover:
+#
+#     [gs_mavlink]
+#     peer = 'listen://0.0.0.0:14550'
+#
+# The upstream default is a connect:// peer, which never binds 14550: with
+# it, every service looks active while the vehicle receives nothing (D2).
+# Everything crosses loopback, so this unit needs no network ordering; the
+# MAVLink sender retries the connection every second on its own.
+
+[Unit]
+Description=Basestation GCS: gamepad MAVLink RC override + FPV window
+Documentation=https://git.wheeli.ca/brian/basetation
+# Starts with the user login session; see the display-environment note above.
+After=default.target
+
+[Service]
+Type=simple
+# The script writes --record output to a relative default ("recordings/"),
+# so pin the working directory to the checkout (or an install dir you keep
+# in sync). %h expands to this user's home directory.
+WorkingDirectory=%h/workspace/basetation
+# Defaults connect to udpout:127.0.0.1:14550, which is the wfb-ng contract
+# above. Add flags as needed, e.g.:
+#   --host <vehicle-ip> --port <port>   remote relay instead of loopback
+#   --no-video                          terminal HUD only, no FPV window
+#   --stream audio:5601:opus:audio      play the drone mic (needs the
+#                                        wheeli-ng F2 audio alignment)
+#   --bench                              bench only: arms at startup
+# If the user manager lacks the display environment, uncomment these:
+#Environment=DISPLAY=:0
+#Environment=XAUTHORITY=%h/.Xauthority
+ExecStart=/usr/bin/env python3 %h/workspace/basetation/gcs_gamepad.py
+# The script handles SIGTERM: it sends neutral, stops the sender and the
+# video pipelines, then exits 0 (shutdown() in gcs_gamepad.py). Keep the
+# default KillSignal; do not use SIGKILL or you lose the neutral frame.
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target
+
+# ---------------------------------------------------------------------------
+# HEADLESS CONTROL-ONLY VARIANT (system unit, no video, no FPV window)
+# ---------------------------------------------------------------------------
+# Only for a GS that flies without a display. Caveats, all untested on this
+# rig: pygame.init() still runs and SDL must find a video driver
+# (SDL_VIDEODRIVER=dummy usually works for joystick input via evdev);
+# there is no FPV window and no audio output; the terminal HUD goes to the
+# journal. Everything crosses loopback, so network.target ordering is
+# symbolic — the app retries its MAVLink connection forever anyway.
+#
+# [Unit]
+# Description=Basestation GCS (headless control only)
+# After=network.target
+# Wants=network.target
+#
+# [Service]
+# Type=simple
+# User=gcs
+# Environment=SDL_VIDEODRIVER=dummy
+# WorkingDirectory=/opt/basetation
+# ExecStart=/usr/bin/python3 /opt/basetation/gcs_gamepad.py --no-video
+# Restart=on-failure
+# RestartSec=3s
+#
+# [Install]
+# WantedBy=multi-user.target
